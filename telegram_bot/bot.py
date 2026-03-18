@@ -3,8 +3,9 @@ import psycopg2
 import os
 import threading
 import requests
+import asyncio
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from datetime import datetime, timedelta
+from datetime import datetime
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from dotenv import load_dotenv
@@ -53,6 +54,29 @@ def run_http_server():
     server = HTTPServer(('0.0.0.0', port), HealthHandler)
     print(f"🌐 HTTP server listening on port {port}")
     server.serve_forever()
+
+# ==================== Декоратор пробуждения ====================
+
+pending_wakeup = set()
+
+def wake_up_decorator(handler):
+    """Декоратор для команд, которые будят бота"""
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = update.effective_user.id
+        
+        # Если бот только проснулся — покажем "ждун"
+        if user_id not in pending_wakeup:
+            pending_wakeup.add(user_id)
+            await update.message.reply_text(
+                "⏳ Бот просыпается... Подожди пару секунд"
+            )
+            # Даём время на полное пробуждение
+            await asyncio.sleep(2)
+            pending_wakeup.remove(user_id)
+        
+        # Выполняем реальную команду
+        return await handler(update, context)
+    return wrapped
 
 # ==================== Проверка пользователя ====================
 
@@ -181,7 +205,7 @@ async def sync_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Accept": "application/vnd.github.v3+json"
     }
     data = {
-        "ref": "main"  # ветка, откуда запускать
+        "ref": "main"
     }
 
     try:
@@ -208,11 +232,11 @@ def main():
     # Создаём приложение
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
-    # Добавляем обработчики команд
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("sync", sync_status))
-    app.add_handler(CommandHandler("syncnow", sync_now))
+    # Добавляем обработчики команд с декоратором пробуждения
+    app.add_handler(CommandHandler("start", wake_up_decorator(start)))
+    app.add_handler(CommandHandler("help", wake_up_decorator(help_command)))
+    app.add_handler(CommandHandler("sync", wake_up_decorator(sync_status)))
+    app.add_handler(CommandHandler("syncnow", wake_up_decorator(sync_now)))
 
     # Запускаем бота
     logger.info("Бот запущен...")
