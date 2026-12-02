@@ -1,4 +1,6 @@
 import os
+from dotenv import load_dotenv
+load_dotenv()
 import re
 import time
 import requests
@@ -29,7 +31,9 @@ def get_last_date_from_db():
             port=SUPABASE_CONFIG['port'],
             database=SUPABASE_CONFIG['database'],
             user=SUPABASE_CONFIG['user'],
-            password=SUPABASE_CONFIG['password']
+            password=SUPABASE_CONFIG['password'],
+            sslmode='require',
+            connect_timeout=10
         )
         cur = conn.cursor()
         cur.execute("SELECT MAX(play_date) FROM public.scrobbles")
@@ -244,7 +248,9 @@ def insert_into_db(tracks):
             port=SUPABASE_CONFIG['port'],
             database=SUPABASE_CONFIG['database'],
             user=SUPABASE_CONFIG['user'],
-            password=SUPABASE_CONFIG['password']
+            password=SUPABASE_CONFIG['password'],
+            sslmode='require',
+            connect_timeout=10
         )
         cur = conn.cursor()
         inserted = 0
@@ -278,7 +284,9 @@ def update_scrobbles_unic():
             port=SUPABASE_CONFIG['port'],
             database=SUPABASE_CONFIG['database'],
             user=SUPABASE_CONFIG['user'],
-            password=SUPABASE_CONFIG['password']
+            password=SUPABASE_CONFIG['password'],
+            sslmode='require',
+            connect_timeout=10
         )
         cur = conn.cursor()
         cur.execute("""
@@ -322,8 +330,11 @@ def main():
     last_date = get_last_date_from_db()
 
     if last_date:
-        from_timestamp = last_date + timedelta(seconds=1)
-        print(f"🔍 Ищем записи после: {from_timestamp}")
+        # Буфер назад: перечитываем «хвост» и полагаемся на ON CONFLICT DO NOTHING.
+        # Покрывает таймзонные сдвиги, повторы треков и задержки Last.fm.
+        BUFFER = timedelta(hours=2)
+        from_timestamp = last_date - BUFFER
+        print(f"🔍 Ищем записи после: {from_timestamp} (с буфером {BUFFER})")
     else:
         from_timestamp = None
         print("🔍 База пуста, загружаем все доступные записи")

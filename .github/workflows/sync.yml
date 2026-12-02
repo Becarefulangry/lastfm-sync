@@ -34,6 +34,7 @@ jobs:
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
         LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
         LASTFM_USER: ${{ secrets.LASTFM_USER }}
+        LASTFM_COOKIES: ${{ secrets.LASTFM_COOKIES }}
         TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
         ALLOWED_USERS: ${{ secrets.ALLOWED_USERS }}
       run: python sync_scrobbles_github.py
