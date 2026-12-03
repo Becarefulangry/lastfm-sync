@@ -1,31 +1,30 @@
-name: Sync Last.fm Scrobbles
+name: Sync Spotify → Supabase
 
 on:
   schedule:
     - cron: '0 */2 * * *'   # каждые 2 часа
-  workflow_dispatch:         # кнопка «Run workflow» вручную
+  workflow_dispatch:
   push:
     branches: [main]
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4.2.2
-    
+
     - name: Set up Python
       uses: actions/setup-python@v5.4.0
       with:
         python-version: '3.11'
-    
+
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements.txt
-        pip install python-telegram-bot==20.7 python-dotenv==1.0.0
-    
+
     - name: Run sync script
       env:
         SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
@@ -36,6 +35,4 @@ jobs:
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-        ALLOWED_USERS: ${{ secrets.ALLOWED_USERS }}
-      run: python sync_scrobbles_github.py
+      run: python sync_lastfm.py
