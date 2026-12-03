@@ -5,3 +5,7 @@
 __pycache__/
 *.pyc
 .spotify_cache
+
+spotify_auth.py
+test_spotify.py
+diag_spotify.py
