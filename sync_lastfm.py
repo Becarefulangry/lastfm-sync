@@ -9,9 +9,71 @@ from config import SUPABASE_CONFIG
 load_dotenv()
 
 # ===== НАСТРОЙКИ =====
-BUFFER = timedelta(hours=2)   # перечитываем «хвост» назад — защита от сдвигов/пропусков
-MAX_REQUESTS = 10             # защита от бесконечной пагинации (500 треков максимум)
+# Буфер — сколько минут «назад» перечитывать от MAX(play_date).
+# Нужен для надёжности:
+#   • если предыдущий запуск cron упал (пропущенные треки подхватятся);
+#   • если Spotify отдал трек с задержкой;
+#   • если на границе возник сдвиг по времени.
+# Дубликаты отсеиваются ON CONFLICT (artist, track, play_date) DO NOTHING.
+# Настраивается через env SYNC_BUFFER_MINUTES. По умолчанию 120 (2 часа).
+BUFFER_MINUTES = int(os.environ.get('SYNC_BUFFER_MINUTES', '120'))
+BUFFER = timedelta(minutes=BUFFER_MINUTES)
+
+MAX_REQUESTS = 10   # защита от бесконечной пагинации (500 треков)
+MAX_RETRIES = 3     # попыток при 429 / 5xx
 # =====================
+
+def _format_buffer(td):
+    """timedelta → '2 ч' / '45 мин' / '1 ч 30 мин' (без '2:00:00')."""
+    minutes = int(td.total_seconds() // 60)
+    h, m = divmod(minutes, 60)
+    if h and m:
+        return f"{h} ч {m} мин"
+    if h:
+        return f"{h} ч"
+    return f"{m} мин"
+
+def _spotify_request(method, url, max_retries=MAX_RETRIES, **kwargs):
+    """
+    HTTP-запрос к Spotify с обработкой:
+      - 429 Too Many Requests → пауза по заголовку Retry-After (или exponential backoff)
+      - 5xx Server Error      → exponential backoff
+    Возвращает последний Response, даже если попытки исчерпаны.
+    """
+    last_response = None
+    for attempt in range(max_retries + 1):
+        try:
+            last_response = requests.request(method, url, timeout=30, **kwargs)
+        except requests.RequestException as e:
+            wait = 2 ** attempt
+            print(f"⏳ Сетевая ошибка ({e}), retry через {wait}s ({attempt+1}/{max_retries})")
+            time.sleep(wait)
+            continue
+
+        if last_response.status_code == 429:
+            if attempt >= max_retries:
+                break
+            retry_after = last_response.headers.get('Retry-After')
+            try:
+                wait = int(retry_after) if retry_after else 2 ** attempt
+            except (ValueError, TypeError):
+                wait = 2 ** attempt
+            wait = max(1, min(wait, 60))
+            print(f"⏳ Spotify 429 Too Many Requests, ждём {wait}s "
+                  f"({attempt+1}/{max_retries}, Retry-After={retry_after})")
+            time.sleep(wait)
+            continue
+
+        if 500 <= last_response.status_code < 600 and attempt < max_retries:
+            wait = 2 ** attempt
+            print(f"⏳ Spotify {last_response.status_code}, retry через {wait}s "
+                  f"({attempt+1}/{max_retries})")
+            time.sleep(wait)
+            continue
+
+        return last_response
+
+    return last_response
 
 def get_last_date_from_db():
     """Получает самую свежую дату из таблицы scrobbles."""
@@ -41,7 +103,8 @@ def get_last_date_from_db():
 
 def _get_spotify_access_token():
     """Обменивает refresh_token на access_token."""
-    r = requests.post(
+    r = _spotify_request(
+        "POST",
         "https://accounts.spotify.com/api/token",
         data={
             "grant_type": "refresh_token",
@@ -51,7 +114,6 @@ def _get_spotify_access_token():
             os.environ["SPOTIFY_CLIENT_ID"],
             os.environ["SPOTIFY_CLIENT_SECRET"],
         ),
-        timeout=30,
     )
     r.raise_for_status()
     return r.json()["access_token"]
@@ -85,11 +147,7 @@ def _parse_spotify_item(item):
         return None
 
 def fetch_from_spotify(from_timestamp=None):
-    """
-    Забирает recently-played из Spotify.
-    Идём НАЗАД от «сейчас» через before — так работает надёжно,
-    даже если треков за период больше 50.
-    """
+    """Забирает recently-played из Spotify (пагинация назад через before)."""
     try:
         access_token = _get_spotify_access_token()
     except Exception as e:
@@ -110,11 +168,11 @@ def fetch_from_spotify(from_timestamp=None):
 
     for attempt in range(MAX_REQUESTS):
         try:
-            r = requests.get(
+            r = _spotify_request(
+                "GET",
                 "https://api.spotify.com/v1/me/player/recently-played",
                 headers=headers,
                 params={"limit": 50, "before": cursor_ms},
-                timeout=30,
             )
             r.raise_for_status()
             items = r.json().get("items", [])
@@ -179,7 +237,7 @@ def parse_track(track):
         return None
 
 def insert_into_db(tracks):
-    """Вставляет новые треки в базу данных."""
+    """Вставляет новые треки в таблицу public.scrobbles."""
     if not tracks:
         return 0
     try:
@@ -217,42 +275,6 @@ def insert_into_db(tracks):
         print(f"❌ Ошибка подключения к БД: {e}")
         return 0
 
-def update_scrobbles_unic():
-    """Обновляет таблицу уникальных треков."""
-    try:
-        conn = psycopg2.connect(
-            host=SUPABASE_CONFIG['host'],
-            port=SUPABASE_CONFIG['port'],
-            database=SUPABASE_CONFIG['database'],
-            user=SUPABASE_CONFIG['user'],
-            password=SUPABASE_CONFIG['password'],
-            sslmode='require',
-            connect_timeout=10,
-        )
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO public.scrobbles_unic (artist, track, first_seen, last_seen, play_count)
-            SELECT
-                artist,
-                track,
-                MIN(play_date) AS first_seen,
-                MAX(play_date) AS last_seen,
-                COUNT(*) AS play_count
-            FROM public.scrobbles
-            WHERE (artist, track) NOT IN (SELECT artist, track FROM public.scrobbles_unic)
-            GROUP BY artist, track
-            ON CONFLICT (artist, track)
-            DO UPDATE SET
-                last_seen = EXCLUDED.last_seen,
-                play_count = public.scrobbles_unic.play_count + EXCLUDED.play_count;
-        """)
-        conn.commit()
-        print("✅ Таблица уникальных треков обновлена")
-        cur.close()
-        conn.close()
-    except Exception as e:
-        print(f"❌ Ошибка обновления уникальных треков: {e}")
-
 def main():
     print("=" * 60)
     print("СИНХРОНИЗАЦИЯ С SPOTIFY → SUPABASE")
@@ -266,7 +288,9 @@ def main():
 
     if last_date:
         from_timestamp = last_date - BUFFER
-        print(f"🔍 Ищем записи после: {from_timestamp} (с буфером {BUFFER})")
+        print(f"🔍 Ищем записи с: {from_timestamp}")
+        print(f"   (буфер {_format_buffer(BUFFER)} назад — защита от пропусков, "
+              f"дубликаты отсеет ON CONFLICT)")
     else:
         from_timestamp = None
         print("🔍 Забираем максимально доступную историю из Spotify (~7 дней)")
@@ -283,8 +307,6 @@ def main():
         print(f"\n📦 Всего треков к обработке: {len(new_tracks)}")
         new_tracks.sort(key=lambda x: x['play_date'])
         inserted = insert_into_db(new_tracks)
-        if inserted > 0:
-            update_scrobbles_unic()
         print(f"\n✅ Синхронизация завершена. Добавлено {inserted} записей.")
     else:
         print("\n✅ Новых записей не найдено.")
