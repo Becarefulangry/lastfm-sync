@@ -2,9 +2,10 @@ name: Sync Last.fm Scrobbles
 
 on:
   schedule:
-    # Запуск каждый день в 3:03 ночи
-    - cron: '3 3 * * *'
-  workflow_dispatch:
+    - cron: '0 */2 * * *'   # каждые 2 часа
+  workflow_dispatch:         # кнопка «Run workflow» вручную
+  push:
+    branches: [main]
 
 jobs:
   sync:
@@ -27,14 +28,14 @@ jobs:
     
     - name: Run sync script
       env:
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
         SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
         SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
-        LASTFM_USER: ${{ secrets.LASTFM_USER }}
-        LASTFM_COOKIES: ${{ secrets.LASTFM_COOKIES }}
         TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
         ALLOWED_USERS: ${{ secrets.ALLOWED_USERS }}
       run: python sync_scrobbles_github.py

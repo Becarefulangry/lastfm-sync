@@ -1,30 +1,20 @@
 import os
-from dotenv import load_dotenv
-load_dotenv()
-import re
 import time
 import requests
 import psycopg2
-from bs4 import BeautifulSoup
-from datetime import datetime, timedelta
-from config import SUPABASE_CONFIG, LASTFM_USER
+from datetime import datetime, timedelta, timezone
+from dotenv import load_dotenv
+from config import SUPABASE_CONFIG
+
+load_dotenv()
 
 # ===== НАСТРОЙКИ =====
-MAX_PAGES = int(os.environ.get('LASTFM_MAX_PAGES', '100'))
+BUFFER = timedelta(hours=2)   # перечитываем «хвост» назад — защита от сдвигов/пропусков
+MAX_REQUESTS = 10             # защита от бесконечной пагинации (500 треков максимум)
 # =====================
 
-def _parse_cookies(cookies_str):
-    cookies = {}
-    if not cookies_str:
-        return cookies
-    for pair in cookies_str.split(';'):
-        pair = pair.strip()
-        if '=' in pair:
-            k, v = pair.split('=', 1)
-            cookies[k.strip()] = v.strip()
-    return cookies
-
 def get_last_date_from_db():
+    """Получает самую свежую дату из таблицы scrobbles."""
     try:
         conn = psycopg2.connect(
             host=SUPABASE_CONFIG['host'],
@@ -33,7 +23,7 @@ def get_last_date_from_db():
             user=SUPABASE_CONFIG['user'],
             password=SUPABASE_CONFIG['password'],
             sslmode='require',
-            connect_timeout=10
+            connect_timeout=10,
         )
         cur = conn.cursor()
         cur.execute("SELECT MAX(play_date) FROM public.scrobbles")
@@ -43,184 +33,133 @@ def get_last_date_from_db():
         if last_date:
             print(f"📅 Последняя запись в БД: {last_date}")
             return last_date
-        else:
-            print("📅 База данных пуста, будем загружать всё")
-            return None
+        print("📅 База данных пуста — забираем всё, что доступно в Spotify")
+        return None
     except Exception as e:
         print(f"❌ Ошибка получения последней даты: {e}")
         return None
 
-_DATE_FORMATS = [
-    "%A %d %b %Y, %I:%M%p",   # Tuesday 1 Dec 2026, 9:59PM
-    "%A %d %B %Y, %I:%M%p",
-    "%A %d %b %Y, %H:%M",      # Tuesday 1 Dec 2026, 21:59
-    "%A %d %B %Y, %H:%M",
-    "%d %b %Y, %I:%M%p",       # 1 Dec 2026, 9:59PM
-    "%d %B %Y, %I:%M%p",
-    "%d %b %Y, %H:%M",         # 1 Dec 2026, 21:59
-    "%d %B %Y, %H:%M",
-    "%Y-%m-%dT%H:%M:%S",       # ISO без таймзоны
-    "%A %d %b %Y",             # Tuesday 1 Dec 2026
-    "%A %d %B %Y",
-    "%d %b %Y",                # 1 Dec 2026
-    "%d %B %Y",
-    "%d %b",                   # 1 Dec (текущий год)
-    "%d %B",
-]
+def _get_spotify_access_token():
+    """Обменивает refresh_token на access_token."""
+    r = requests.post(
+        "https://accounts.spotify.com/api/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": os.environ["SPOTIFY_REFRESH_TOKEN"],
+        },
+        auth=(
+            os.environ["SPOTIFY_CLIENT_ID"],
+            os.environ["SPOTIFY_CLIENT_SECRET"],
+        ),
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()["access_token"]
 
-def _parse_date_str(s):
-    """Разбирает строку даты Last.fm в naive datetime (UTC)."""
-    if not s:
-        return None
-    s = s.strip()
-    # убираем хвостовую таймзону, если есть: "Z", "+00:00", "+0000"
-    s = re.sub(r'(?:Z|[+-]\d{2}:?\d{2})$', '', s).strip()
-    for fmt in _DATE_FORMATS:
-        try:
-            dt = datetime.strptime(s, fmt)
-            if '%Y' not in fmt:
-                dt = dt.replace(year=datetime.now().year)
-            return dt
-        except ValueError:
-            continue
-    return None
-
-def _parse_row(row):
-    """Парсит <tr class="chartlist-row"> с HTML-страницы Last.fm library."""
-
-    # --- Название трека ---
-    track_name = ''
-    track_a = row.select_one('td.chartlist-name a')
-    if track_a:
-        track_name = (track_a.get('title') or track_a.get_text(strip=True) or '').strip()
-    if not track_name:
-        play_a = row.select_one('td.chartlist-play a[data-track-name]')
-        if play_a:
-            track_name = (play_a.get('data-track-name') or '').strip()
-    if not track_name:
-        return None
-
-    # --- Исполнитель ---
-    artist = ''
-    artist_a = row.select_one('td.chartlist-artist a')
-    if artist_a:
-        artist = (artist_a.get('title') or artist_a.get_text(strip=True) or '').strip()
-    if not artist:
-        play_a = row.select_one('td.chartlist-play a[data-artist-name]')
-        if play_a:
-            artist = (play_a.get('data-artist-name') or '').strip()
-
-    # --- Альбом ---
-    album = ''
-    img_el = row.select_one('td.chartlist-image img[alt]')
-    if img_el:
-        album = (img_el.get('alt') or '').strip()
-        if album.startswith('Album cover for '):
-            album = album[len('Album cover for '):]
-
-    # --- Дата ---
-    play_date = None
-
-    # 1) <time datetime="ISO"> — если когда-нибудь появится, это самый точный источник
-    time_el = row.select_one('time[datetime]')
-    if time_el:
-        dt_attr = (time_el.get('datetime') or '').strip()
-        if dt_attr:
-            try:
-                play_date = datetime.fromisoformat(dt_attr.replace('Z', '+00:00')).replace(tzinfo=None)
-            except Exception:
-                play_date = None
-
-    # 2) Главный источник: <span title="Tuesday 1 Dec 2026, 9:59pm">
-    if not play_date:
-        span_title = row.select_one('.chartlist-timestamp span[title]')
-        if span_title:
-            play_date = _parse_date_str(span_title.get('title'))
-
-    # 3) Фолбэк: title на самом .chartlist-timestamp
-    if not play_date:
-        ts_el = row.select_one('.chartlist-timestamp[title]')
-        if ts_el:
-            play_date = _parse_date_str(ts_el.get('title'))
-
-    if not play_date:
-        if os.environ.get('LASTFM_DEBUG') == '1':
-            print("⚠️ DEBUG: не удалось извлечь дату:")
-            print(str(row)[:2000])
-        return None
-
-    return {
-        'artist': {'#text': artist},
-        'name': track_name,
-        'album': {'#text': album},
-        'date': {'#text': play_date.strftime("%d %b %Y, %H:%M")},
-    }
-
-def fetch_from_lastfm(from_timestamp=None, page=1):
-    cookies = _parse_cookies(os.environ.get('LASTFM_COOKIES', '').strip())
-
-    url = f"https://www.last.fm/user/{LASTFM_USER}/library"
-    params = {'page': page} if page > 1 else {}
-
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
-                      'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Referer': 'https://www.last.fm/',
-    }
-
+def _parse_spotify_item(item):
+    """Spotify item → dict в формате API v2 (для совместимости с parse_track)."""
     try:
-        response = requests.get(url, params=params, cookies=cookies, headers=headers,
-                                timeout=30, allow_redirects=True)
+        played_at = item.get("played_at")
+        track = item.get("track")
+        if not played_at or not track:
+            return None
+
+        play_date = datetime.fromisoformat(
+            played_at.replace("Z", "+00:00")
+        ).replace(tzinfo=None)
+
+        artist = ", ".join(a["name"] for a in track.get("artists", []))
+        album = (track.get("album") or {}).get("name", "")
+        name = track.get("name", "")
+        if not name:
+            return None
+
+        return {
+            'artist': {'#text': artist},
+            'album': {'#text': album},
+            'name': name,
+            'date': {'#text': play_date.strftime("%d %b %Y, %H:%M")},
+        }
     except Exception as e:
-        print(f"❌ Ошибка запроса к Last.fm: {e}")
-        return [], 0
+        print(f"⚠️ Ошибка парсинга Spotify-трека: {e}")
+        return None
 
-    if '/login' in response.url:
-        print("❌ Last.fm перенаправил на логин — cookies невалидны или истекли")
-        return [], 0
+def fetch_from_spotify(from_timestamp=None):
+    """
+    Забирает recently-played из Spotify.
+    Идём НАЗАД от «сейчас» через before — так работает надёжно,
+    даже если треков за период больше 50.
+    """
+    try:
+        access_token = _get_spotify_access_token()
+    except Exception as e:
+        print(f"❌ Не удалось получить Spotify access_token: {e}")
+        return []
 
-    if response.status_code != 200:
-        print(f"❌ Ошибка API: HTTP {response.status_code}")
-        return [], 0
+    headers = {"Authorization": f"Bearer {access_token}"}
 
-    soup = BeautifulSoup(response.text, 'html.parser')
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    if from_timestamp:
+        from_ms = int(from_timestamp.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    else:
+        from_ms = int((now_utc - timedelta(days=7)).replace(tzinfo=timezone.utc).timestamp() * 1000)
 
-    total_pages = 1
-    for a in soup.select('.pagination a[href]'):
-        m = re.search(r'page=(\d+)', a['href'])
-        if m:
-            try:
-                total_pages = max(total_pages, int(m.group(1)))
-            except ValueError:
-                pass
+    cursor_ms = int(now_utc.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    all_tracks = []
+    seen = set()
 
-    rows = soup.select('tr.chartlist-row')
-    if not rows:
-        print(f"⚠️ Не найдено строк на странице {page} — возможно, изменилась верстка")
-        return [], 0
+    for attempt in range(MAX_REQUESTS):
+        try:
+            r = requests.get(
+                "https://api.spotify.com/v1/me/player/recently-played",
+                headers=headers,
+                params={"limit": 50, "before": cursor_ms},
+                timeout=30,
+            )
+            r.raise_for_status()
+            items = r.json().get("items", [])
+        except Exception as e:
+            print(f"❌ Ошибка запроса к Spotify: {e}")
+            break
 
-    tracks = []
-    for row in rows:
-        parsed = _parse_row(row)
-        if not parsed:
-            continue
-        if from_timestamp:
-            try:
-                pd = datetime.strptime(parsed['date']['#text'], "%d %b %Y, %H:%M")
-                if pd <= from_timestamp:
-                    continue
-            except Exception:
+        if not items:
+            break
+
+        reached_old = False
+        min_ms = cursor_ms
+
+        for item in items:
+            played_at = item.get("played_at")
+            if not played_at or played_at in seen:
                 continue
-        tracks.append(parsed)
+            seen.add(played_at)
 
-    print(f"📥 Получено {len(tracks)} треков со страницы {page}/{total_pages} (HTML)")
-    return tracks, total_pages
+            item_ms = int(
+                datetime.fromisoformat(played_at.replace("Z", "+00:00")).timestamp() * 1000
+            )
+            min_ms = min(min_ms, item_ms)
+
+            if item_ms < from_ms:
+                reached_old = True
+                continue
+
+            parsed = _parse_spotify_item(item)
+            if parsed:
+                all_tracks.append(parsed)
+
+        if reached_old or len(items) < 50:
+            break
+
+        if min_ms >= cursor_ms:
+            break
+        cursor_ms = min_ms - 1
+        time.sleep(1)
+
+    print(f"📥 Получено {len(all_tracks)} треков из Spotify")
+    return all_tracks
 
 def parse_track(track):
-    if '@attr' in track and track['@attr'].get('nowplaying') == 'true':
-        return None
+    """Парсит dict в формат для БД."""
     try:
         date_str = track.get('date', {}).get('#text', '')
         if not date_str:
@@ -233,13 +172,14 @@ def parse_track(track):
             'artist': artist,
             'album': album,
             'track': track_name,
-            'play_date': play_date
+            'play_date': play_date,
         }
     except Exception as e:
         print(f"⚠️ Ошибка парсинга трека: {e}")
         return None
 
 def insert_into_db(tracks):
+    """Вставляет новые треки в базу данных."""
     if not tracks:
         return 0
     try:
@@ -250,7 +190,7 @@ def insert_into_db(tracks):
             user=SUPABASE_CONFIG['user'],
             password=SUPABASE_CONFIG['password'],
             sslmode='require',
-            connect_timeout=10
+            connect_timeout=10,
         )
         cur = conn.cursor()
         inserted = 0
@@ -278,6 +218,7 @@ def insert_into_db(tracks):
         return 0
 
 def update_scrobbles_unic():
+    """Обновляет таблицу уникальных треков."""
     try:
         conn = psycopg2.connect(
             host=SUPABASE_CONFIG['host'],
@@ -286,7 +227,7 @@ def update_scrobbles_unic():
             user=SUPABASE_CONFIG['user'],
             password=SUPABASE_CONFIG['password'],
             sslmode='require',
-            connect_timeout=10
+            connect_timeout=10,
         )
         cur = conn.cursor()
         cur.execute("""
@@ -294,9 +235,9 @@ def update_scrobbles_unic():
             SELECT
                 artist,
                 track,
-                MIN(play_date) as first_seen,
-                MAX(play_date) as last_seen,
-                COUNT(*) as play_count
+                MIN(play_date) AS first_seen,
+                MAX(play_date) AS last_seen,
+                COUNT(*) AS play_count
             FROM public.scrobbles
             WHERE (artist, track) NOT IN (SELECT artist, track FROM public.scrobbles_unic)
             GROUP BY artist, track
@@ -314,61 +255,39 @@ def update_scrobbles_unic():
 
 def main():
     print("=" * 60)
-    print("СИНХРОНИЗАЦИЯ С LAST.FM (HTML-скрапинг)")
+    print("СИНХРОНИЗАЦИЯ С SPOTIFY → SUPABASE")
     print("=" * 60)
 
-    if not LASTFM_USER:
-        print("❌ Ошибка: LASTFM_USER не указан в .env")
+    if not os.environ.get("SPOTIFY_REFRESH_TOKEN"):
+        print("❌ Ошибка: SPOTIFY_REFRESH_TOKEN не задан")
         return
-
-    cookies = os.environ.get('LASTFM_COOKIES', '').strip()
-    if cookies:
-        print("🔐 Используем cookies для авторизации")
-    else:
-        print("⚠️ LASTFM_COOKIES не задана — вероятен редирект на логин")
 
     last_date = get_last_date_from_db()
 
     if last_date:
-        # Буфер назад: перечитываем «хвост» и полагаемся на ON CONFLICT DO NOTHING.
-        # Покрывает таймзонные сдвиги, повторы треков и задержки Last.fm.
-        BUFFER = timedelta(hours=2)
         from_timestamp = last_date - BUFFER
         print(f"🔍 Ищем записи после: {from_timestamp} (с буфером {BUFFER})")
     else:
         from_timestamp = None
-        print("🔍 База пуста, загружаем все доступные записи")
+        print("🔍 Забираем максимально доступную историю из Spotify (~7 дней)")
 
-    page = 1
-    total_pages = 1
-    all_new_tracks = []
+    raw_tracks = fetch_from_spotify(from_timestamp)
 
-    while page <= total_pages and page <= MAX_PAGES:
-        print(f"\n📄 Страница {page}...")
-        tracks, total_pages = fetch_from_lastfm(from_timestamp, page)
-        new_tracks = []
-        for track in tracks:
-            parsed = parse_track(track)
-            if parsed:
-                new_tracks.append(parsed)
-        if new_tracks:
-            all_new_tracks.extend(new_tracks)
-            print(f"   Найдено {len(new_tracks)} новых треков на странице")
-        else:
-            print("   Новых треков на странице нет")
-            break
-        page += 1
-        time.sleep(1)
+    new_tracks = []
+    for track in raw_tracks:
+        parsed = parse_track(track)
+        if parsed:
+            new_tracks.append(parsed)
 
-    if all_new_tracks:
-        print(f"\n📦 Всего найдено новых треков: {len(all_new_tracks)}")
-        all_new_tracks.sort(key=lambda x: x['play_date'])
-        inserted = insert_into_db(all_new_tracks)
+    if new_tracks:
+        print(f"\n📦 Всего треков к обработке: {len(new_tracks)}")
+        new_tracks.sort(key=lambda x: x['play_date'])
+        inserted = insert_into_db(new_tracks)
         if inserted > 0:
             update_scrobbles_unic()
         print(f"\n✅ Синхронизация завершена. Добавлено {inserted} записей.")
     else:
-        print("\n✅ Новых записей не найдено. База данных актуальна.")
+        print("\n✅ Новых записей не найдено.")
 
     print("\n" + "=" * 60)
 
