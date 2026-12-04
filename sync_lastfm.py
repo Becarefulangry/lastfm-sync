@@ -9,13 +9,6 @@ from config import SUPABASE_CONFIG
 load_dotenv()
 
 # ===== НАСТРОЙКИ =====
-# Буфер — сколько минут «назад» перечитывать от MAX(play_date).
-# Нужен для надёжности:
-#   • если предыдущий запуск cron упал (пропущенные треки подхватятся);
-#   • если Spotify отдал трек с задержкой;
-#   • если на границе возник сдвиг по времени.
-# Дубликаты отсеиваются ON CONFLICT (artist, track, play_date) DO NOTHING.
-# Настраивается через env SYNC_BUFFER_MINUTES. По умолчанию 120 (2 часа).
 BUFFER_MINUTES = int(os.environ.get('SYNC_BUFFER_MINUTES', '120'))
 BUFFER = timedelta(minutes=BUFFER_MINUTES)
 
@@ -24,7 +17,6 @@ MAX_RETRIES = 3     # попыток при 429 / 5xx
 # =====================
 
 def _format_buffer(td):
-    """timedelta → '2 ч' / '45 мин' / '1 ч 30 мин' (без '2:00:00')."""
     minutes = int(td.total_seconds() // 60)
     h, m = divmod(minutes, 60)
     if h and m:
@@ -34,12 +26,7 @@ def _format_buffer(td):
     return f"{m} мин"
 
 def _spotify_request(method, url, max_retries=MAX_RETRIES, **kwargs):
-    """
-    HTTP-запрос к Spotify с обработкой:
-      - 429 Too Many Requests → пауза по заголовку Retry-After (или exponential backoff)
-      - 5xx Server Error      → exponential backoff
-    Возвращает последний Response, даже если попытки исчерпаны.
-    """
+    """HTTP-запрос к Spotify с retry на 429/5xx/сетевые ошибки."""
     last_response = None
     for attempt in range(max_retries + 1):
         try:
@@ -59,15 +46,13 @@ def _spotify_request(method, url, max_retries=MAX_RETRIES, **kwargs):
             except (ValueError, TypeError):
                 wait = 2 ** attempt
             wait = max(1, min(wait, 60))
-            print(f"⏳ Spotify 429 Too Many Requests, ждём {wait}s "
-                  f"({attempt+1}/{max_retries}, Retry-After={retry_after})")
+            print(f"⏳ Spotify 429, ждём {wait}s ({attempt+1}/{max_retries}, Retry-After={retry_after})")
             time.sleep(wait)
             continue
 
         if 500 <= last_response.status_code < 600 and attempt < max_retries:
             wait = 2 ** attempt
-            print(f"⏳ Spotify {last_response.status_code}, retry через {wait}s "
-                  f"({attempt+1}/{max_retries})")
+            print(f"⏳ Spotify {last_response.status_code}, retry через {wait}s ({attempt+1}/{max_retries})")
             time.sleep(wait)
             continue
 
@@ -76,7 +61,6 @@ def _spotify_request(method, url, max_retries=MAX_RETRIES, **kwargs):
     return last_response
 
 def get_last_date_from_db():
-    """Получает самую свежую дату из таблицы scrobbles."""
     try:
         conn = psycopg2.connect(
             host=SUPABASE_CONFIG['host'],
@@ -102,7 +86,6 @@ def get_last_date_from_db():
         return None
 
 def _get_spotify_access_token():
-    """Обменивает refresh_token на access_token."""
     r = _spotify_request(
         "POST",
         "https://accounts.spotify.com/api/token",
@@ -118,8 +101,23 @@ def _get_spotify_access_token():
     r.raise_for_status()
     return r.json()["access_token"]
 
+def _extract_release_year(album):
+    """
+    Spotify album.release_date — строка вида '2023', '2023-05', '2023-05-12'.
+    Берём год из первых 4 символов. Если не получилось — None.
+    """
+    if not album:
+        return None
+    raw = (album.get("release_date") or "").strip()
+    if len(raw) >= 4 and raw[:4].isdigit():
+        try:
+            return int(raw[:4])
+        except ValueError:
+            return None
+    return None
+
 def _parse_spotify_item(item):
-    """Spotify item → dict в формате API v2 (для совместимости с parse_track)."""
+    """Spotify item → dict в формате API v2 (для parse_track)."""
     try:
         played_at = item.get("played_at")
         track = item.get("track")
@@ -130,24 +128,30 @@ def _parse_spotify_item(item):
             played_at.replace("Z", "+00:00")
         ).replace(tzinfo=None)
 
-        artist = ", ".join(a["name"] for a in track.get("artists", []))
-        album = (track.get("album") or {}).get("name", "")
+        artists = track.get("artists") or []
+        # Только первый артист — без ", Bill Frisell", ", Joe Bonamassa" и т.д.
+        artist = (artists[0].get("name") or "").strip() if artists else ""
+
+        album_obj = track.get("album") or {}
+        album_name = (album_obj.get("name") or "").strip()
+        release_year = _extract_release_year(album_obj)
+
         name = track.get("name", "")
         if not name:
             return None
 
         return {
             'artist': {'#text': artist},
-            'album': {'#text': album},
+            'album': {'#text': album_name},
             'name': name,
             'date': {'#text': play_date.strftime("%d %b %Y, %H:%M")},
+            'release_year': release_year,
         }
     except Exception as e:
         print(f"⚠️ Ошибка парсинга Spotify-трека: {e}")
         return None
 
 def fetch_from_spotify(from_timestamp=None):
-    """Забирает recently-played из Spotify (пагинация назад через before)."""
     try:
         access_token = _get_spotify_access_token()
     except Exception as e:
@@ -217,7 +221,6 @@ def fetch_from_spotify(from_timestamp=None):
     return all_tracks
 
 def parse_track(track):
-    """Парсит dict в формат для БД."""
     try:
         date_str = track.get('date', {}).get('#text', '')
         if not date_str:
@@ -231,13 +234,13 @@ def parse_track(track):
             'album': album,
             'track': track_name,
             'play_date': play_date,
+            'release_year': track.get('release_year'),
         }
     except Exception as e:
         print(f"⚠️ Ошибка парсинга трека: {e}")
         return None
 
 def insert_into_db(tracks):
-    """Вставляет новые треки в таблицу public.scrobbles."""
     if not tracks:
         return 0
     try:
@@ -255,11 +258,12 @@ def insert_into_db(tracks):
         for track in tracks:
             try:
                 cur.execute("""
-                    INSERT INTO public.scrobbles (artist, album, track, play_date)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO public.scrobbles (artist, album, track, play_date, release_year)
+                    VALUES (%s, %s, %s, %s, %s)
                     ON CONFLICT (artist, track, play_date) DO NOTHING
                     RETURNING id;
-                """, (track['artist'], track['album'], track['track'], track['play_date']))
+                """, (track['artist'], track['album'], track['track'],
+                      track['play_date'], track.get('release_year')))
                 if cur.fetchone():
                     inserted += 1
             except Exception as e:
