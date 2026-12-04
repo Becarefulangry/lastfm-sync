@@ -2,13 +2,12 @@ name: Sync Spotify → Supabase
 
 on:
   schedule:
-    # каждые 90 минут: 16 запусков в сутки
-    # UTC. Для Варшавы (CET/CEST) прибавляйте +1 или +2 часа
-    - cron: '0 */3 * * *'        # 00:00, 03:00, 06:00, 09:00, 12:00, 15:00, 18:00, 21:00 UTC
-    - cron: '30 1-22/3 * * *'    # 01:30, 04:30, 07:30, 10:30, 13:30, 16:30, 19:30, 22:30 UTC
-  workflow_dispatch:
+    # Каждые 2 часа в :07 UTC. Одна простая строка вместо двух.
+    # :07 — «некруглая» минута, меньше шансов попасть под пик GitHub.
+    - cron: '7 */2 * * *'
+  workflow_dispatch:      # ручной запуск (для отладки)
   push:
-    branches: [main]
+    branches: [main]      # любой push в main → сразу запуск
 
 jobs:
   sync:
@@ -38,4 +37,5 @@ jobs:
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
+        SYNC_BUFFER_MINUTES: "360"
       run: python sync_lastfm.py
