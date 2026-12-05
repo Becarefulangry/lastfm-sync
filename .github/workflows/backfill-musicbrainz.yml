@@ -33,8 +33,7 @@ jobs:
         branch: main                         # Ветка, где запускается workflow
         name: musicbrainz-cache              # Имя артефакта
         path: .                              # Куда распаковать
-        search_artifacts: true               # Искать среди всех артефактов
-        workflow_conclusion: "success,failure,timed_out,cancelled"   # ← ДОБАВИТЬ
+        search_artifacts: ""                 # Искать среди всех артефактов
         if_no_artifact_found: ignore         # Не падать, если артефакта нет (первый запуск)
 
     - name: Run backfill script
