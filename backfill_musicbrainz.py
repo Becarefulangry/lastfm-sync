@@ -42,49 +42,35 @@ CHUNK = 5000
 KEY_PREFIX = 'album|'
 
 def search_musicbrainz(artist, album):
-    """Ищет год первого релиза через release-group, с запасным вариантом через release."""
+    """Один запрос к /release/. Возвращает год издания (приближение к году оригинала).
+    Троттлинг изнутри: гарантирует >= 1.05с между запросами."""
+    start = time.time()
+    result = None
     headers = {"User-Agent": USER_AGENT}
-    base_url = "https://musicbrainz.org/ws/2/"
-
-    # Попытка 1: release-group (год первого релиза)
-    query_rg = f'artist:"{artist}" AND releasegroup:"{album}"'
+    query = f'artist:"{artist}" AND release:"{album}"'
     try:
         r = requests.get(
-            f"{base_url}release-group/",
+            "https://musicbrainz.org/ws/2/release/",
             headers=headers,
-            params={"query": query_rg, "fmt": "json", "limit": 1},
-            timeout=30
-        )
-        if r.status_code == 200:
-            items = r.json().get("release-groups", [])
-            if items and items[0].get("first-release-date"):
-                date_str = items[0]["first-release-date"]
-                if len(date_str) >= 4 and date_str[:4].isdigit():
-                    return int(date_str[:4])
-    except Exception:
-        pass
-
-    time.sleep(DELAY)  # Пауза перед вторым запросом
-
-    # Попытка 2: release (год издания)
-    query_r = f'artist:"{artist}" AND release:"{album}"'
-    try:
-        r = requests.get(
-            f"{base_url}release/",
-            headers=headers,
-            params={"query": query_r, "fmt": "json", "limit": 1},
+            params={"query": query, "fmt": "json", "limit": 1},
             timeout=30
         )
         if r.status_code == 200:
             items = r.json().get("releases", [])
-            if items and items[0].get("date"):
-                date_str = items[0]["date"]
+            if items:
+                date_str = items[0].get("date") or ""
                 if len(date_str) >= 4 and date_str[:4].isdigit():
-                    return int(date_str[:4])
+                    result = int(date_str[:4])
     except Exception:
         pass
 
-    return None
+    # Точный интервал: спим только остаток до 1.05с
+    elapsed = time.time() - start
+    remaining = 1.05 - elapsed
+    if remaining > 0:
+        time.sleep(remaining)
+
+    return result
 
 def load_cache():
     if os.path.exists(CACHE_FILE):
@@ -172,7 +158,6 @@ def main():
         for artist, album in tqdm(todo, desc="MusicBrainz search", unit="album"):
             key = f"{KEY_PREFIX}{artist}|{album}"
             cache[key] = search_musicbrainz(artist, album)
-            time.sleep(DELAY)
 
             if len(cache) % 200 == 0:
                 save_cache(cache)

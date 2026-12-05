@@ -6,7 +6,7 @@ on:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 350  # 5 часов 50 минут — меньше лимита GitHub (6 часов)
+    timeout-minutes: 360  # 5 часов 50 минут — меньше лимита GitHub (6 часов)
 
     steps:
     - name: Checkout repository
