@@ -29,12 +29,10 @@ jobs:
     - name: Download cache artifact (if exists)
       uses: dawidd6/action-download-artifact@v6
       with:
-        workflow: backfill-musicbrainz.yml   # Имя файла workflow
-        branch: main                         # Ветка, где запускается workflow
-        name: musicbrainz-cache              # Имя артефакта
-        path: .                              # Куда распаковать
-        if_no_artifact_found: ignore         # Не падать, если артефакта нет (первый запуск)
-        workflow_conclusion: ""
+        run_id: 47509771854
+        name: musicbrainz-cache
+        path: .
+        if_no_artifact_found: ignore
 
     - name: Run backfill script
       env:
