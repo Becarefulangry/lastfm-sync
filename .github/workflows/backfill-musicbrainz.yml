@@ -48,4 +48,5 @@ jobs:
           musicbrainz_cache.json
           musicbrainz_backfill_part_*.sql
         retention-days: 30
+        overwrite: true          # ← ДОБАВИТЬ
       if: always()  # Загружаем даже если скрипт был прерван по таймауту
