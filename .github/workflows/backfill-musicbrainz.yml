@@ -8,6 +8,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360  # 5 часов 50 минут — меньше лимита GitHub (6 часов)
 
+    permissions:
+      actions: read      # ← ДОБАВИТЬ ЭТО
+      contents: read     # ← и это, на всякий случай (нужно для checkout)
+
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4.2.2
