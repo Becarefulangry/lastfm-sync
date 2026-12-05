@@ -33,8 +33,8 @@ jobs:
         branch: main                         # Ветка, где запускается workflow
         name: musicbrainz-cache              # Имя артефакта
         path: .                              # Куда распаковать
-        search_artifacts: ""                 # Искать среди всех артефактов
         if_no_artifact_found: ignore         # Не падать, если артефакта нет (первый запуск)
+        workflow_conclusion: ""
 
     - name: Run backfill script
       env:
