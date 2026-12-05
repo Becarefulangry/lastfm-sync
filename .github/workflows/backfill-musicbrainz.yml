@@ -23,11 +23,14 @@ jobs:
         pip install requests psycopg2-binary tqdm python-dotenv
 
     - name: Download cache artifact (if exists)
-      uses: actions/download-artifact@v4
+      uses: dawidd6/action-download-artifact@v6
       with:
-        name: musicbrainz-cache
-        path: .
-      continue-on-error: true  # Если артефакта нет (первый запуск), не падаем
+        workflow: backfill-musicbrainz.yml   # Имя файла workflow
+        branch: main                         # Ветка, где запускается workflow
+        name: musicbrainz-cache              # Имя артефакта
+        path: .                              # Куда распаковать
+        search_artifacts: true               # Искать среди всех артефактов
+        if_no_artifact_found: ignore         # Не падать, если артефакта нет (первый запуск)
 
     - name: Run backfill script
       env:
