@@ -147,6 +147,7 @@ def main():
     print(f"📊 Уникальных (artist, album): {len(pairs)}")
 
     todo = [(a, al) for a, al in pairs if f"{KEY_PREFIX}{a}|{al}" not in cache]
+    todo = todo[:500]   # ← ТЕСТ: только первые 500, потом убрать
     print(f"🎯 К обработке: {len(todo)}")
 
     if not todo:
