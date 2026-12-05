@@ -1,0 +1,51 @@
+name: Backfill MusicBrainz Years
+
+on:
+  workflow_dispatch:  # Ручной запуск через кнопку в Actions
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350  # 5 часов 50 минут — меньше лимита GitHub (6 часов)
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4.2.2
+
+    - name: Set up Python
+      uses: actions/setup-python@v5.4.0
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests psycopg2-binary tqdm python-dotenv
+
+    - name: Download cache artifact (if exists)
+      uses: actions/download-artifact@v4
+      with:
+        name: musicbrainz-cache
+        path: .
+      continue-on-error: true  # Если артефакта нет (первый запуск), не падаем
+
+    - name: Run backfill script
+      env:
+        USE_SUPABASE: "true"
+        SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
+        SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
+        SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
+        SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
+        SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
+        MUSICBRAINZ_USER_AGENT: "LastfmYearBackfill/1.0.0 ( anotherchina@gmail.com )"  # Замените на свой email!
+      run: python backfill_musicbrainz.py
+
+    - name: Upload cache artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: musicbrainz-cache
+        path: |
+          musicbrainz_cache.json
+          musicbrainz_backfill_part_*.sql
+        retention-days: 30
+      if: always()  # Загружаем даже если скрипт был прерван по таймауту
