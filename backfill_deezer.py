@@ -28,7 +28,7 @@ SQL_SCHEMA = "public.scrobbles"
 CHUNK = 5000
 KEY_PREFIX = "album|"
 DELAY = 0.3
-TEST_LIMIT = 200
+TEST_LIMIT = None
 
 
 def norm(s):
