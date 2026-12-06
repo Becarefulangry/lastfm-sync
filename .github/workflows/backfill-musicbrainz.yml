@@ -29,7 +29,7 @@ jobs:
     - name: Download cache artifact (if exists)
       uses: dawidd6/action-download-artifact@v6
       with:
-        run_id: 47509771854
+        run_id: 47562352256
         name: musicbrainz-cache
         path: .
         if_no_artifact_found: ignore
