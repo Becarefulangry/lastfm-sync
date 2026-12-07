@@ -9,3 +9,4 @@ __pycache__/
 spotify_auth.py
 test_spotify.py
 diag_spotify.py
+sync.log
