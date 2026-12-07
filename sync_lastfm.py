@@ -12,8 +12,8 @@ load_dotenv()
 BUFFER_MINUTES = int(os.environ.get('SYNC_BUFFER_MINUTES', '120'))
 BUFFER = timedelta(minutes=BUFFER_MINUTES)
 
-MAX_REQUESTS = 10   # защита от бесконечной пагинации (500 треков)
-MAX_RETRIES = 3     # попыток при 429 / 5xx
+MAX_REQUESTS = 10
+MAX_RETRIES = 3
 # =====================
 
 def _format_buffer(td):
@@ -26,7 +26,6 @@ def _format_buffer(td):
     return f"{m} мин"
 
 def _spotify_request(method, url, max_retries=MAX_RETRIES, **kwargs):
-    """HTTP-запрос к Spotify с retry на 429/5xx/сетевые ошибки."""
     last_response = None
     for attempt in range(max_retries + 1):
         try:
@@ -102,10 +101,6 @@ def _get_spotify_access_token():
     return r.json()["access_token"]
 
 def _extract_release_year(album):
-    """
-    Spotify album.release_date — строка вида '2023', '2023-05', '2023-05-12'.
-    Берём год из первых 4 символов. Если не получилось — None.
-    """
     if not album:
         return None
     raw = (album.get("release_date") or "").strip()
@@ -117,7 +112,6 @@ def _extract_release_year(album):
     return None
 
 def _parse_spotify_item(item):
-    """Spotify item → dict в формате API v2 (для parse_track)."""
     try:
         played_at = item.get("played_at")
         track = item.get("track")
@@ -129,8 +123,8 @@ def _parse_spotify_item(item):
         ).replace(tzinfo=None)
 
         artists = track.get("artists") or []
-        # Только первый артист — без ", Bill Frisell", ", Joe Bonamassa" и т.д.
         artist = (artists[0].get("name") or "").strip() if artists else ""
+        primary_artist_id = (artists[0].get("id") or "").strip() if artists else ""
 
         album_obj = track.get("album") or {}
         album_name = (album_obj.get("name") or "").strip()
@@ -146,6 +140,11 @@ def _parse_spotify_item(item):
             'name': name,
             'date': {'#text': play_date.strftime("%d %b %Y, %H:%M")},
             'release_year': release_year,
+            'track_id': track.get("id") or None,
+            'album_id': album_obj.get("id") or None,
+            'primary_artist_id': primary_artist_id or None,
+            'isrc': (track.get("external_ids") or {}).get("isrc") or None,
+            'album_type': album_obj.get("album_type") or None,
         }
     except Exception as e:
         print(f"⚠️ Ошибка парсинга Spotify-трека: {e}")
@@ -235,6 +234,11 @@ def parse_track(track):
             'track': track_name,
             'play_date': play_date,
             'release_year': track.get('release_year'),
+            'track_id': track.get('track_id'),
+            'album_id': track.get('album_id'),
+            'primary_artist_id': track.get('primary_artist_id'),
+            'isrc': track.get('isrc'),
+            'album_type': track.get('album_type'),
         }
     except Exception as e:
         print(f"⚠️ Ошибка парсинга трека: {e}")
@@ -258,12 +262,19 @@ def insert_into_db(tracks):
         for track in tracks:
             try:
                 cur.execute("""
-                    INSERT INTO public.scrobbles (artist, album, track, play_date, release_year)
-                    VALUES (%s, %s, %s, %s, %s)
+                    INSERT INTO public.scrobbles
+                        (artist, album, track, play_date, release_year,
+                         track_id, album_id, primary_artist_id, isrc, album_type)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (artist, track, play_date) DO NOTHING
                     RETURNING id;
-                """, (track['artist'], track['album'], track['track'],
-                      track['play_date'], track.get('release_year')))
+                """, (
+                    track['artist'], track['album'], track['track'],
+                    track['play_date'], track.get('release_year'),
+                    track.get('track_id'), track.get('album_id'),
+                    track.get('primary_artist_id'), track.get('isrc'),
+                    track.get('album_type'),
+                ))
                 if cur.fetchone():
                     inserted += 1
             except Exception as e:

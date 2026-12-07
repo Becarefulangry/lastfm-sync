@@ -1,0 +1,54 @@
+name: Backfill Spotify Metadata
+
+on:
+  workflow_dispatch:  # только через cron-job.org или ручной запуск
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4.2.2
+
+    - name: Set up Python
+      uses: actions/setup-python@v5.4.0
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests psycopg2-binary python-dotenv
+
+    - name: Restore backfill state
+      uses: actions/cache@v4
+      with:
+        path: backfill_state.json
+        key: spotify-meta-state-${{ github.run_id }}
+        restore-keys: |
+          spotify-meta-state-
+
+    - name: Run backfill
+      env:
+        USE_SUPABASE: "true"
+        SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
+        SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
+        SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
+        SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
+        SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+      run: python backfill_spotify_meta.py
+
+    - name: Save backfill state
+      uses: actions/cache/save@v4
+      with:
+        path: backfill_state.json
+        key: spotify-meta-state-${{ github.run_id }}
+      if: always()
