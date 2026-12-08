@@ -1,0 +1,68 @@
+name: Backfill Discogs Years
+
+on:
+  workflow_dispatch:
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4.2.2
+
+    - name: Set up Python
+      uses: actions/setup-python@v5.4.0
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests psycopg2-binary python-dotenv unidecode
+
+    - name: Restore Discogs state
+      uses: actions/cache@v4
+      with:
+        path: |
+          discogs_state.json
+          discogs_cache.json
+        key: discogs-state-${{ github.run_id }}
+        restore-keys: |
+          discogs-state-
+
+    - name: Run Discogs backfill
+      env:
+        USE_SUPABASE: "true"
+        SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
+        SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
+        SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
+        SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
+        SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
+        DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+        DISCOGS_USER_AGENT: "LastfmYearBackfill/1.0 (anotherchina@gmail.com)"
+      run: python backfill_discogs.py
+
+    - name: Save Discogs state
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          discogs_state.json
+          discogs_cache.json
+        key: discogs-state-${{ github.run_id }}
+      if: always()
+
+    - name: Upload SQL files
+      uses: actions/upload-artifact@v4
+      with:
+        name: discogs-sql
+        path: |
+          discogs_backfill_part_*.sql
+          discogs_cache.json
+        retention-days: 30
+        overwrite: true
+      if: always()
