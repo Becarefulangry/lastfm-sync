@@ -1,13 +1,7 @@
 name: Sync Spotify → Supabase
 
 on:
-  schedule:
-    # Каждые 2 часа в :07 UTC. Одна простая строка вместо двух.
-    # :07 — «некруглая» минута, меньше шансов попасть под пик GitHub.
-    - cron: '7 */2 * * *'
-  workflow_dispatch:      # ручной запуск (для отладки)
-  push:
-    branches: [main]      # любой push в main → сразу запуск
+  workflow_dispatch:  # только вручную или через cron-job.org
 
 jobs:
   sync:
