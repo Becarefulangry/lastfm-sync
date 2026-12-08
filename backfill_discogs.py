@@ -12,8 +12,8 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = 100          # пар за один запуск (~6 мин при RATE_LIMIT=2.5)
-RATE_LIMIT = 2.5          # 24 req/min = 40% от лимита Discogs (60/min)
+BATCH_SIZE = 150          # ~6.3 мин при RATE_LIMIT=1.8
+RATE_LIMIT = 1.8          # ~33 req/min = 55% от лимита Discogs
 MAX_RETRIES = 3
 CHUNK = 5000              # пар в одном SQL-файле
 KEY_PREFIX = "album|"
