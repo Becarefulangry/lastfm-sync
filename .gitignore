@@ -23,3 +23,7 @@ backfill_state.json
 check_cooldown.py
 debug_backfill.py
 test_backfill_20.py
+
+discogs_state.json
+test_discogs.py
+deezer_cache.json
