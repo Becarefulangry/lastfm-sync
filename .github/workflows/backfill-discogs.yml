@@ -3,6 +3,10 @@ name: Backfill Discogs Years
 on:
   workflow_dispatch:
 
+concurrency:
+  group: discogs-backfill
+  cancel-in-progress: false
+
 jobs:
   backfill:
     runs-on: ubuntu-latest
