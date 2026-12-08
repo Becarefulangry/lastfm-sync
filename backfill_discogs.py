@@ -12,11 +12,51 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = 200          # пар за один запуск (~5-6 мин при RATE_LIMIT=1.2)
-RATE_LIMIT = 1.2          # 50 req/min = 83% от лимита Discogs (60/min)
+BATCH_SIZE = 100          # пар за один запуск (~6 мин при RATE_LIMIT=2.5)
+RATE_LIMIT = 2.5          # 24 req/min = 40% от лимита Discogs (60/min)
 MAX_RETRIES = 3
 CHUNK = 5000              # пар в одном SQL-файле
 KEY_PREFIX = "album|"
+# =====================
+
+# ===== МЕТРИКИ ЗАПРОСОВ (диагностика rate limit) =====
+_REQ_STATS = {
+    'count': 0,
+    'rate_remaining': None,
+    'rate_used': None,
+    'start_time': None,
+    'last_reset_warning': False,
+}
+
+def _req_start():
+    if _REQ_STATS['start_time'] is None:
+        _REQ_STATS['start_time'] = time.time()
+    _REQ_STATS['count'] += 1
+
+def _req_update_rate(r):
+    """Обновляет метрики rate limit из заголовков Discogs."""
+    rem = r.headers.get('X-Discogs-RateLimit-Remaining')
+    used = r.headers.get('X-Discogs-RateLimit-Used')
+    if rem is not None:
+        try:
+            _REQ_STATS['rate_remaining'] = int(rem)
+        except (ValueError, TypeError):
+            pass
+    if used is not None:
+        try:
+            _REQ_STATS['rate_used'] = int(used)
+        except (ValueError, TypeError):
+            pass
+
+    # Предупреждение, если близко к 0
+    if _REQ_STATS['rate_remaining'] is not None:
+        if _REQ_STATS['rate_remaining'] < 5 and not _REQ_STATS['last_reset_warning']:
+            print(f"   ⚠️ Discogs rate limit: remaining={_REQ_STATS['rate_remaining']}, "
+                  f"used={_REQ_STATS['rate_used']} — близко к лимиту",
+                  flush=True)
+            _REQ_STATS['last_reset_warning'] = True
+        elif _REQ_STATS['rate_remaining'] >= 10:
+            _REQ_STATS['last_reset_warning'] = False
 # =====================
 
 DISCOGS_TOKEN = os.environ['DISCOGS_TOKEN']
@@ -92,6 +132,7 @@ def _search_q(artist, album, type_param=None):
 
     for attempt in range(MAX_RETRIES):
         start = time.time()
+        _req_start()
         try:
             r = requests.get(
                 "https://api.discogs.com/database/search",
@@ -102,6 +143,9 @@ def _search_q(artist, album, type_param=None):
         except Exception:
             time.sleep(2 ** attempt)
             continue
+
+        # Обновляем rate-limit метрики из headers (доступны на любом ответе)
+        _req_update_rate(r)
 
         if r.status_code == 429:
             ra = r.headers.get('Retry-After')
@@ -289,6 +333,13 @@ def main():
     print("BACKFILL DISCOGS YEARS (q-based, master-first)")
     print("=" * 60)
 
+    # Сброс метрик запросов на каждый прогон
+    _REQ_STATS['count'] = 0
+    _REQ_STATS['rate_remaining'] = None
+    _REQ_STATS['rate_used'] = None
+    _REQ_STATS['start_time'] = None
+    _REQ_STATS['last_reset_warning'] = False
+
     state = load_state()
     now = datetime.now(timezone.utc)
 
@@ -339,7 +390,7 @@ def main():
                 state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
                 if state['consecutive_429s'] >= 3:
                     ban_seconds = max(retry_after, 3600)
-                    print(f"🚫 3 подряд 429 → бан {ban_seconds/60:.0f} мин")
+                    print(f"🚫 3 подряд 429 → бан {ban_seconds/60:.0f} мин", flush=True)
                 else:
                     ban_seconds = retry_after
                 ban_until = now + timedelta(seconds=ban_seconds)
@@ -347,11 +398,11 @@ def main():
                 save_state(state)
                 save_cache(cache)
                 print(f"🚫 429. BAN до {ban_until.isoformat()}. "
-                      f"Обработано: {processed}")
+                      f"Обработано: {processed}", flush=True)
                 banned = True
                 break
             if code == 'auth':
-                print(f"❌ 401/403 — токен неверный или заблокирован")
+                print(f"❌ 401/403 — токен неверный или заблокирован", flush=True)
                 break
             # network — пропускаем запись, но курсор НЕ двигаем
             # (при следующем запуске попробуем снова)
@@ -365,10 +416,14 @@ def main():
         if year:
             found += 1
 
-        if processed % 50 == 0:
+        if processed % 25 == 0:
             save_cache(cache)
             save_state(state)
-            print(f"   ... {processed} обработано, {found} найдено")
+            rate_info = ""
+            if _REQ_STATS['rate_remaining'] is not None:
+                rate_info = f" | rate: {_REQ_STATS['rate_remaining']} left"
+            print(f"   ... {processed} обработано, {found} найдено{rate_info}",
+                  flush=True)
 
     if not banned:
         state['consecutive_429s'] = 0
@@ -380,9 +435,22 @@ def main():
     write_sql_chunks(cache)
 
     total_with_year = sum(1 for v in cache.values() if v is not None)
+
+    # Итоговая статистика запросов
+    elapsed_total = (time.time() - _REQ_STATS['start_time']) if _REQ_STATS['start_time'] else 0
+    avg_per_req = (elapsed_total / _REQ_STATS['count']) if _REQ_STATS['count'] else 0
+    rpm = (_REQ_STATS['count'] / (elapsed_total / 60)) if elapsed_total > 0 else 0
+
     print(f"\n📊 Итог: обработано {processed}, найдено {found}")
     print(f"   total_processed за всё время: {state['total_processed']}")
     print(f"   cache: {len(cache)} записей, с годом: {total_with_year}")
+    print(f"\n📈 Rate limit stats:")
+    print(f"   Запросов за прогон: {_REQ_STATS['count']}")
+    print(f"   Среднее время запроса: {avg_per_req:.2f} сек")
+    print(f"   Реальный RPM: {rpm:.1f} req/min (лимит Discogs: 60/min)")
+    if _REQ_STATS['rate_remaining'] is not None:
+        print(f"   Last X-Discogs-RateLimit-Remaining: {_REQ_STATS['rate_remaining']}")
+        print(f"   Last X-Discogs-RateLimit-Used: {_REQ_STATS['rate_used']}")
 
 
 if __name__ == '__main__':
