@@ -10,3 +10,12 @@ spotify_auth.py
 test_spotify.py
 diag_spotify.py
 sync.log
+
+# Backfill artifacts (не коммитим)
+musicbrainz_cache.json
+musicbrainz_backfill_part_*.sql
+deezer_cache.json
+deezer_backfill_part_*.sql
+discogs_cache.json
+discogs_backfill_part_*.sql
+backfill_state.json
