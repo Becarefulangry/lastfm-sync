@@ -180,7 +180,7 @@ def fetch_batch(last_id, limit):
           AND artist IS NOT NULL AND artist <> ''
           AND track IS NOT NULL AND track <> ''
         GROUP BY artist, track
-        HAVING MAX(id) > %s
+        HAVING MIN(id) > %s
         ORDER BY MIN(id)
         LIMIT %s
     """, (last_id, limit))
@@ -277,7 +277,7 @@ def main():
 
         # Курсор двигаем в любом случае (кроме network error)
         processed_groups += 1
-        state['last_id'] = max_id
+        state['last_id'] = min_id
         state['total_processed'] = state.get('total_processed', 0) + 1
 
         if processed_groups % 10 == 0:

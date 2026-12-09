@@ -1,7 +1,7 @@
 name: Backfill Spotify Metadata
 
 on:
-  workflow_dispatch:  # только через cron-job.org или ручной запуск
+  workflow_dispatch:
 
 concurrency:
   group: spotify-meta-backfill
@@ -29,39 +29,13 @@ jobs:
         python -m pip install --upgrade pip
         pip install requests psycopg2-binary python-dotenv unidecode
 
-    - name: Restore Spotify backfill state
+    - name: Restore Spotify backfill state (v3)
       uses: actions/cache@v4
       with:
         path: backfill_state.json
-        key: spotify-meta-state-${{ github.run_id }}
+        key: spotify-meta-state-v3-${{ github.run_id }}
         restore-keys: |
-          spotify-meta-state-
-
-    # ============ RESET STALE STATE (ONE-TIME) ============
-    # В старом скрипте (до группировки) last_id был row_id (170).
-    # В новом формате last_id — MAX(id) группы. Если last_id < 500 — это
-    # наследство старого формата. Сбрасываем ОДИН раз (флаг v2_reset).
-    - name: Reset stale state (one-time, v2)
-      run: |
-        python3 <<'PYEOF'
-        import json, os
-        if os.path.exists('backfill_state.json'):
-            with open('backfill_state.json') as f:
-                s = json.load(f)
-            lid = s.get('last_id', 0)
-            tp = s.get('total_processed', 0)
-            if lid < 500 and not s.get('v2_reset'):
-                print(f"⚠️ Reset: last_id={lid} → 0 (stale from old format)")
-                s['last_id'] = 0
-                s['total_processed'] = 0
-                s['v2_reset'] = True
-                with open('backfill_state.json', 'w') as f:
-                    json.dump(s, f, indent=2)
-            else:
-                print(f"✅ State OK: last_id={lid}, total={tp}, v2_reset={s.get('v2_reset', False)}")
-        else:
-            print("ℹ️ No state file — fresh start")
-        PYEOF
+          spotify-meta-state-v3-
 
     - name: Run Spotify backfill
       env:
@@ -78,9 +52,9 @@ jobs:
         SPOTIFY_RATE_LIMIT: "10.0"
       run: python backfill_spotify_meta.py
 
-    - name: Save Spotify backfill state
+    - name: Save Spotify backfill state (v3)
       uses: actions/cache/save@v4
       with:
         path: backfill_state.json
-        key: spotify-meta-state-${{ github.run_id }}
+        key: spotify-meta-state-v3-${{ github.run_id }}
       if: always()
