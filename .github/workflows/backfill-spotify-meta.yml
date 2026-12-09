@@ -3,10 +3,14 @@ name: Backfill Spotify Metadata
 on:
   workflow_dispatch:  # только через cron-job.org или ручной запуск
 
+concurrency:
+  group: spotify-meta-backfill
+  cancel-in-progress: false
+
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
 
     permissions:
       contents: read
@@ -23,9 +27,9 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install requests psycopg2-binary python-dotenv
+        pip install requests psycopg2-binary python-dotenv unidecode
 
-    - name: Restore backfill state
+    - name: Restore Spotify backfill state
       uses: actions/cache@v4
       with:
         path: backfill_state.json
@@ -33,20 +37,22 @@ jobs:
         restore-keys: |
           spotify-meta-state-
 
-    - name: Run backfill
+    - name: Run Spotify backfill
       env:
         USE_SUPABASE: "true"
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
         SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
         SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
-        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+        SPOTIFY_BATCH_SIZE: "100"
+        SPOTIFY_RATE_LIMIT: "10.0"
       run: python backfill_spotify_meta.py
 
-    - name: Save backfill state
+    - name: Save Spotify backfill state
       uses: actions/cache/save@v4
       with:
         path: backfill_state.json
