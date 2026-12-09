@@ -5,12 +5,16 @@ import time
 import requests
 import psycopg2
 from datetime import datetime, timezone, timedelta
+from dotenv import load_dotenv
 
-# ===== НАСТРОЙКИ (щадящий режим — 149 дней) =====
-BATCH_SIZE = 170              # пар за один запуск (~5.7 мин при RATE_LIMIT=2.0)
-RATE_LIMIT = 2.0              # 1 запрос / 2 сек = 30 req/min (в 6 раз ниже rate limit)
+load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
+
+# ===== НАСТРОЙКИ (щадящий режим) =====
+BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '25'))
+RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '25.0'))
+MAX_RETRIES = 3
 STATE_FILE = "backfill_state.json"
-# =================================================
+# =====================================
 
 DB_CONFIG = {
     'host': os.environ['SUPABASE_HOST'],
@@ -18,27 +22,134 @@ DB_CONFIG = {
     'database': os.environ['SUPABASE_DATABASE'],
     'user': os.environ['SUPABASE_USER'],
     'password': os.environ['SUPABASE_PASSWORD'],
-    'sslmode': 'require',
-    'connect_timeout': 30,
+    'sslmode': 'require', 'connect_timeout': 30,
 }
+
+
+def _norm(s):
+    if not s: return ""
+    return re.sub(r'[^a-z0-9]', '', str(s).lower().strip())
+
+
+def _match(a, b):
+    na, nb = _norm(a), _norm(b)
+    if not na or not nb: return False
+    if na == nb: return True
+    if na in nb or nb in na:
+        longer, shorter = max(len(na), len(nb)), min(len(na), len(nb))
+        if longer and shorter / longer >= 0.7: return True
+    return False
+
+
+def _extract_release_year(album):
+    """Spotify album.release_date = '2023', '2023-05', '2023-05-12'."""
+    if not album: return None
+    raw = (album.get('release_date') or '').strip()
+    if len(raw) >= 4 and raw[:4].isdigit():
+        try: return int(raw[:4])
+        except ValueError: return None
+    return None
+
+
+def _extract_meta(item):
+    """Из Spotify item → dict для UPDATE (включая release_year)."""
+    album = item.get('album') or {}
+    artists = item.get('artists') or []
+    return {
+        'track_id': item.get('id'),
+        'album_id': album.get('id'),
+        'primary_artist_id': artists[0].get('id') if artists else None,
+        'isrc': (item.get('external_ids') or {}).get('isrc'),
+        'album_type': album.get('album_type'),
+        'release_year': _extract_release_year(album),
+    }
+
+
+def _try_query(headers, q, artist, track_name):
+    """Один query с retry на 5xx. Возвращает (meta, error)."""
+    for attempt in range(MAX_RETRIES):
+        start = time.time()
+        try:
+            r = requests.get(
+                "https://api.spotify.com/v1/search",
+                headers=headers,
+                params={"q": q, "type": "track", "limit": 10},
+                timeout=20,
+            )
+        except Exception:
+            time.sleep(2 ** attempt); continue
+
+        if r.status_code == 429:
+            ra = r.headers.get('Retry-After')
+            try: ra = int(ra) if ra else 3600
+            except (ValueError, TypeError): ra = 3600
+            return None, ('ban', ra)
+        if r.status_code == 401: return None, ('auth', None)
+        if r.status_code in (502, 503, 504):
+            time.sleep(2 ** attempt); continue
+        if r.status_code != 200:
+            time.sleep(2 ** attempt); continue
+
+        items = r.json().get('tracks', {}).get('items', [])
+        candidates = []
+        for item in items:
+            item_artists = item.get('artists') or []
+            item_artist = item_artists[0].get('name', '') if item_artists else ''
+            if _match(artist, item_artist): candidates.append(item)
+
+        # 1) Strict match трека
+        for item in candidates:
+            if _match(track_name, item.get('name', '')):
+                elapsed = time.time() - start
+                rem = RATE_LIMIT - elapsed
+                if rem > 0: time.sleep(rem)
+                return _extract_meta(item), None
+
+        # 2) Fallback: ровно один кандидат от артиста
+        if len(candidates) == 1:
+            elapsed = time.time() - start
+            rem = RATE_LIMIT - elapsed
+            if rem > 0: time.sleep(rem)
+            return _extract_meta(candidates[0]), None
+
+        # 3) Несколько кандидатов, ни один не matched
+        elapsed = time.time() - start
+        rem = RATE_LIMIT - elapsed
+        if rem > 0: time.sleep(rem)
+        return None, None
+
+    return None, ('network', None)
+
+
+def search_track(token, artist, track_name):
+    """Multi-strategy: сначала field-quoted, потом bare."""
+    headers = {"Authorization": f"Bearer {token}"}
+    queries = [
+        f'artist:"{artist}" track:"{track_name}"',
+        f'{artist} {track_name}',
+    ]
+    for q in queries:
+        meta, err = _try_query(headers, q, artist, track_name)
+        if err is None:
+            if meta is not None: return ('ok', meta)
+            continue
+        code, payload = err
+        return (code, payload)
+    return ('ok', None)
+
 
 def load_state():
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, encoding='utf-8') as f:
-            return json.load(f)
-    return {
-        'ban_until': None,
-        'last_id': 0,
-        'consecutive_429s': 0,
-        'total_processed': 0,
-        'last_run_at': None,
-    }
+        with open(STATE_FILE, encoding='utf-8') as f: return json.load(f)
+    return {'ban_until': None, 'last_id': 0, 'consecutive_429s': 0,
+            'total_processed': 0, 'last_run_at': None}
+
 
 def save_state(state):
     tmp = STATE_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(state, f, indent=2)
+    with open(tmp, 'w', encoding='utf-8') as f: json.dump(state, f, indent=2)
     os.replace(tmp, STATE_FILE)
+
 
 def get_token():
     r = requests.post(
@@ -51,78 +162,10 @@ def get_token():
     r.raise_for_status()
     return r.json()["access_token"]
 
-def _norm(s):
-    if not s:
-        return ""
-    return re.sub(r'[^a-z0-9]', '', str(s).lower())
-
-def _match(a, b):
-    na, nb = _norm(a), _norm(b)
-    if not na or not nb:
-        return False
-    if na == nb:
-        return True
-    if na in nb or nb in na:
-        longer, shorter = max(len(na), len(nb)), min(len(na), len(nb))
-        if longer and shorter / longer >= 0.7:
-            return True
-    return False
-
-def search_track(token, artist, track_name):
-    start = time.time()
-    headers = {"Authorization": f"Bearer {token}"}
-    q = f'artist:"{artist}" track:"{track_name}"'
-
-    try:
-        r = requests.get(
-            "https://api.spotify.com/v1/search",
-            headers=headers,
-            params={"q": q, "type": "track", "limit": 5},
-            timeout=20,
-        )
-    except Exception:
-        return ('error', None)
-
-    if r.status_code == 429:
-        retry_after = r.headers.get('Retry-After')
-        try:
-            retry_after = int(retry_after) if retry_after else 3600
-        except (ValueError, TypeError):
-            retry_after = 3600
-        return ('ban', retry_after)
-
-    if r.status_code == 401:
-        return ('auth', None)
-
-    if r.status_code != 200:
-        return ('error', None)
-
-    data = r.json().get('tracks', {}).get('items', [])
-
-    result = None
-    for item in data:
-        item_artist = (item.get('artists') or [{}])[0].get('name', '')
-        item_track = item.get('name', '')
-        if not (_match(artist, item_artist) and _match(track_name, item_track)):
-            continue
-        album = item.get('album') or {}
-        result = {
-            'track_id': item.get('id'),
-            'album_id': album.get('id'),
-            'primary_artist_id': (item.get('artists') or [{}])[0].get('id'),
-            'isrc': (item.get('external_ids') or {}).get('isrc'),
-            'album_type': album.get('album_type'),
-        }
-        break
-
-    elapsed = time.time() - start
-    remaining = RATE_LIMIT - elapsed
-    if remaining > 0:
-        time.sleep(remaining)
-
-    return ('ok', result)
 
 def fetch_batch(last_id, limit):
+    """Берём записи WHERE track_id IS NULL — те, где нужен track_id.
+    release_year может быть заполнен — COALESCE не перезапишет."""
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     cur.execute("""
@@ -133,29 +176,31 @@ def fetch_batch(last_id, limit):
         LIMIT %s
     """, (last_id, limit))
     rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    cur.close(); conn.close()
     return rows
 
+
 def update_row(row_id, meta):
+    """COALESCE: если поле уже заполнено — оставляем; если NULL — заполняем из Spotify."""
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     try:
         cur.execute("""
             UPDATE public.scrobbles
-            SET track_id = %s,
-                album_id = %s,
-                primary_artist_id = %s,
-                isrc = %s,
-                album_type = %s
+            SET track_id = COALESCE(track_id, %s),
+                album_id = COALESCE(album_id, %s),
+                primary_artist_id = COALESCE(primary_artist_id, %s),
+                isrc = COALESCE(isrc, %s),
+                album_type = COALESCE(album_type, %s),
+                release_year = COALESCE(release_year, %s)
             WHERE id = %s
         """, (meta['track_id'], meta['album_id'], meta['primary_artist_id'],
-              meta['isrc'], meta['album_type'], row_id))
+              meta['isrc'], meta['album_type'], meta.get('release_year'), row_id))
         conn.commit()
         return cur.rowcount > 0
     finally:
-        cur.close()
-        conn.close()
+        cur.close(); conn.close()
+
 
 def main():
     print("=" * 60)
@@ -166,66 +211,47 @@ def main():
     now = datetime.now(timezone.utc)
 
     if state.get('ban_until'):
-        ban_until = datetime.fromisoformat(state['ban_until'].replace('Z', '+00:00'))
-        if ban_until > now:
-            remaining = ban_until - now
-            print(f"🚫 BAN ACTIVE до {ban_until.isoformat()} "
-                  f"(осталось {remaining.total_seconds()/3600:.1f} ч)")
+        bu = datetime.fromisoformat(state['ban_until'].replace('Z', '+00:00'))
+        if bu > now:
+            rem = bu - now
+            print(f"🚫 BAN ACTIVE до {bu.isoformat()} ({rem.total_seconds()/60:.1f} мин)")
             print(f"   Пропускаем. total_processed={state.get('total_processed', 0)}")
             return
 
     try:
         token = get_token()
     except Exception as e:
-        print(f"❌ Ошибка получения токена: {e}")
-        return
+        print(f"❌ Ошибка получения токена: {e}"); return
 
     rows = fetch_batch(state.get('last_id', 0), BATCH_SIZE)
     if not rows:
         print("📭 Больше нет записей с track_id IS NULL — сбрасываю last_id=0")
-        state['last_id'] = 0
-        save_state(state)
-        return
+        state['last_id'] = 0; save_state(state); return
 
     print(f"🎯 Обрабатываю {len(rows)} пар (last_id={state.get('last_id', 0)})")
-    print(f"   Ожидаемое время: ~{len(rows) * RATE_LIMIT / 60:.1f} мин")
+    print(f"   Ожидаемое время: ~{len(rows) * RATE_LIMIT * 1.3 / 60:.1f} мин")
 
-    processed = 0
-    found = 0
+    processed = found = 0
     banned = False
 
     for row_id, artist, track_name in rows:
         status, payload = search_track(token, artist, track_name)
 
         if status == 'ban':
-            retry_after = payload
+            ra = payload
             state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
-
-            if state['consecutive_429s'] >= 3:
-                ban_seconds = max(retry_after, 24 * 3600)
-                print(f"🚫 3 подряд 429 → BAN на 24 часа")
-            else:
-                ban_seconds = retry_after
-
-            ban_until = now + timedelta(seconds=ban_seconds)
-            state['ban_until'] = ban_until.isoformat()
+            ban_sec = max(ra, 86400) if state['consecutive_429s'] >= 3 else ra
+            state['ban_until'] = (now + timedelta(seconds=ban_sec)).isoformat()
             save_state(state)
-            print(f"🚫 429. BAN до {ban_until.isoformat()} "
-                  f"({ban_seconds/3600:.1f} ч). До бана обработано: {processed}")
-            banned = True
-            break
+            print(f"🚫 429. BAN до {state['ban_until']} ({ban_sec/3600:.1f} ч). Обработано: {processed}")
+            banned = True; break
 
         if status == 'auth':
-            print(f"❌ 401 Unauthorized — refresh_token протух")
-            break
+            print(f"❌ 401 — refresh_token протух"); break
 
-        if status == 'error':
-            continue
-
-        if payload:
+        if status == 'ok' and payload:
             try:
-                if update_row(row_id, payload):
-                    found += 1
+                if update_row(row_id, payload): found += 1
             except Exception as e:
                 print(f"⚠️ Ошибка UPDATE id={row_id}: {e}")
                 continue
@@ -234,18 +260,17 @@ def main():
         state['last_id'] = row_id
         state['total_processed'] = state.get('total_processed', 0) + 1
 
-        if processed % 50 == 0:
+        if processed % 10 == 0:
             save_state(state)
-            print(f"   ... {processed} обработано, {found} найдено")
+            print(f"   ... {processed} обработано, {found} найдено", flush=True)
 
-    if not banned:
-        state['consecutive_429s'] = 0
-
+    if not banned: state['consecutive_429s'] = 0
     state['last_run_at'] = now.isoformat()
     save_state(state)
 
     print(f"\n📊 Итог: обработано {processed}, найдено {found}")
-    print(f"   total_processed за всё время: {state['total_processed']}")
+    print(f"   total_processed: {state['total_processed']}")
+
 
 if __name__ == '__main__':
     main()

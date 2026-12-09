@@ -27,3 +27,25 @@ test_backfill_20.py
 discogs_state.json
 test_discogs.py
 deezer_cache.json
+
+# Verification / one-off debug scripts
+verify_upload.py
+sync_lastfm_fixed.py
+network_test.py
+check_tables.py
+check_local_db.py
+check_lastfm_vs_db.py
+export_to_csv_final.py
+
+# Verification / one-off debug scripts
+verify_upload.py
+sync_scrobbles_only.py
+sync_lastfm_fixed.py
+network_test.py
+check_tables.py
+check_local_db.py
+check_lastfm_vs_db.py
+export_to_csv_final.py
+backfill_track_discogs.py
+phase2_discogs_*.json
+phase2_discogs_part_*.sql
