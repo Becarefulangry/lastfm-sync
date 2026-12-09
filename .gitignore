@@ -49,3 +49,15 @@ export_to_csv_final.py
 backfill_track_discogs.py
 phase2_discogs_*.json
 phase2_discogs_part_*.sql
+backfill_track_musicbrainz.py
+backfill_track_discogs.py
+phase2_mb_*.json
+phase2_mb_part_*.sql
+phase2_discogs_*.json
+phase2_discogs_part_*.sql
+backfill_track_musicbrainz.py
+backfill_track_discogs.py
+phase2_mb_*.json
+phase2_mb_part_*.sql
+phase2_discogs_*.json
+phase2_discogs_part_*.sql
