@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = 400          # было 150, fetch больше — компенсирует cache-переполнение
+BATCH_SIZE = 600          # было 400, 28 прогонов без 429
 RATE_LIMIT = 1.8          # ~33 req/min = 55% от лимита Discogs
 MAX_RETRIES = 3
 CHUNK = 5000              # пар в одном SQL-файле
