@@ -289,6 +289,68 @@ def insert_into_db(tracks):
     except Exception as e:
         print(f"❌ Ошибка подключения к БД: {e}")
         return 0
+    
+def propagate_known_metadata():
+    """Копирует track_id/isrc/album_type и release_year из уже заполненных строк в NULL-строки."""
+    conn = psycopg2.connect(
+        host=SUPABASE_CONFIG['host'],
+        port=SUPABASE_CONFIG['port'],
+        database=SUPABASE_CONFIG['database'],
+        user=SUPABASE_CONFIG['user'],
+        password=SUPABASE_CONFIG['password'],
+        sslmode='require',
+        connect_timeout=10,
+    )
+    cur = conn.cursor()
+    try:
+        # 1) track_id/isrc/album_type по (artist, track)
+        cur.execute("""
+            UPDATE public.scrobbles AS s
+            SET track_id = COALESCE(s.track_id, known.track_id),
+                album_id = COALESCE(s.album_id, known.album_id),
+                primary_artist_id = COALESCE(s.primary_artist_id, known.primary_artist_id),
+                isrc = COALESCE(s.isrc, known.isrc),
+                album_type = COALESCE(s.album_type, known.album_type)
+            FROM (
+                SELECT artist, track,
+                       MIN(track_id) AS track_id,
+                       MIN(album_id) AS album_id,
+                       MIN(primary_artist_id) AS primary_artist_id,
+                       MIN(isrc) AS isrc,
+                       MIN(album_type) AS album_type
+                FROM public.scrobbles
+                WHERE track_id IS NOT NULL
+                GROUP BY artist, track
+            ) AS known
+            WHERE s.artist = known.artist
+              AND s.track = known.track
+              AND s.track_id IS NULL;
+        """)
+        n1 = cur.rowcount
+
+        # 2) release_year по (artist, album)
+        cur.execute("""
+            UPDATE public.scrobbles AS s
+            SET release_year = known.release_year
+            FROM (
+                SELECT artist, album, MIN(release_year) AS release_year
+                FROM public.scrobbles
+                WHERE release_year IS NOT NULL
+                GROUP BY artist, album
+            ) AS known
+            WHERE s.artist = known.artist
+              AND s.album = known.album
+              AND s.release_year IS NULL;
+        """)
+        n2 = cur.rowcount
+        conn.commit()
+        print(f"🔗 Propagated: {n1} строк track_id, {n2} строк release_year")
+    except Exception as e:
+        print(f"⚠️ Ошибка propagate: {e}")
+        conn.rollback()
+    finally:
+        cur.close()
+        conn.close()    
 
 def main():
     print("=" * 60)
@@ -323,6 +385,9 @@ def main():
         new_tracks.sort(key=lambda x: x['play_date'])
         inserted = insert_into_db(new_tracks)
         print(f"\n✅ Синхронизация завершена. Добавлено {inserted} записей.")
+        # ↓ ДОБАВИТЬ
+        if inserted > 0:
+            propagate_known_metadata()
     else:
         print("\n✅ Новых записей не найдено.")
 
