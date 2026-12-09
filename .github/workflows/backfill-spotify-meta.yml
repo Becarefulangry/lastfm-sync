@@ -29,13 +29,13 @@ jobs:
         python -m pip install --upgrade pip
         pip install requests psycopg2-binary python-dotenv unidecode
 
-    - name: Restore Spotify backfill state (v3)
+    - name: Restore Spotify backfill state (v4)
       uses: actions/cache@v4
       with:
         path: backfill_state.json
-        key: spotify-meta-state-v3-${{ github.run_id }}
+        key: spotify-meta-state-v4-${{ github.run_id }}
         restore-keys: |
-          spotify-meta-state-v3-
+          spotify-meta-state-v4-
 
     - name: Run Spotify backfill
       env:
@@ -52,9 +52,9 @@ jobs:
         SPOTIFY_RATE_LIMIT: "10.0"
       run: python backfill_spotify_meta.py
 
-    - name: Save Spotify backfill state (v3)
+    - name: Save Spotify backfill state (v4)
       uses: actions/cache/save@v4
       with:
         path: backfill_state.json
-        key: spotify-meta-state-v3-${{ github.run_id }}
+        key: spotify-meta-state-v4-${{ github.run_id }}
       if: always()
