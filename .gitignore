@@ -61,3 +61,5 @@ phase2_mb_*.json
 phase2_mb_part_*.sql
 phase2_discogs_*.json
 phase2_discogs_part_*.sql
+
+check_spotify_cooldown.py
