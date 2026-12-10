@@ -70,3 +70,11 @@ jobs:
         retention-days: 30
         overwrite: true
       if: always()
+
+    - name: Ping Cronitor (success)
+      if: success()
+      run: curl -fsS -m 10 "${{ secrets.CRONITOR_PING_SPOTIFY_BACKFILL }}?state=ok" || true
+
+    - name: Ping Cronitor (fail)
+      if: failure()
+      run: curl -fsS -m 10 "${{ secrets.CRONITOR_PING_SPOTIFY_BACKFILL }}?state=fail" || true

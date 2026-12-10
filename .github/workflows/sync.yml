@@ -23,6 +23,8 @@ jobs:
 
     - name: Run sync script
       env:
+        CRONITOR_PING_SYNC: ${{ secrets.CRONITOR_PING_SYNC }}
+        MAX_DATA_AGE_HOURS: "24"
         SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
         SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
         SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
@@ -33,3 +35,4 @@ jobs:
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
         SYNC_BUFFER_MINUTES: "360"
       run: python sync_lastfm.py
+
