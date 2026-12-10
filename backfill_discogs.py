@@ -254,8 +254,13 @@ def save_cache(cache):
 # ===== SQL =====
 
 def sql_escape(s):
-    return (s or '').replace("'", "''")
-
+    s = (s or '')
+    s = s.replace("'", "''")
+    s = s.replace('\u2018', "''")
+    s = s.replace('\u2019', "''")
+    s = s.replace('\u00a0', ' ')
+    s = s.replace('\x00', '')
+    return s
 
 def write_sql_chunks(cache):
     rows = []
