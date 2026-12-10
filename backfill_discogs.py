@@ -15,7 +15,7 @@ load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 BATCH_SIZE = 600          # было 400, 28 прогонов без 429
 RATE_LIMIT = 1.8          # ~33 req/min = 55% от лимита Discogs
 MAX_RETRIES = 3
-CHUNK = 4000            # было 5000 — слишком много для Supabase SQL Editor
+CHUNK = 500            # было 5000 — слишком много для Supabase SQL Editor
 KEY_PREFIX = "album|"
 # =====================
 
