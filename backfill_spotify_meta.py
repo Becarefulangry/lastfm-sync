@@ -203,17 +203,27 @@ def update_batch(artist, track, meta):
 
 def _compute_backoff_seconds(consecutive: int, retry_after: int) -> int:
     """
-    Exponential backoff:
-      consecutive=1 → max(retry_after, 1h)
-      consecutive=2 → max(retry_after, 4h)
-      consecutive>=3 → max(retry_after, 24h)
-    Доверяем Retry-After от Spotify, если он больше нашего backoff.
+    Exponential backoff, но с доверием Retry-After от Spotify.
+    
+    - consecutive=1 → max(retry_after, 30 мин)
+    - consecutive=2 → max(retry_after, 2 ч)
+    - consecutive>=3 → max(retry_after, 24 ч), но не больше 24 ч
+    
+    Spotify обычно возвращает Retry-After в секундах (16339s ≈ 4.5ч).
+    Если Retry-After больше нашего backoff — доверяем Spotify.
     """
+    # Базовый backoff по количеству подряд 429
     if consecutive >= 3:
-        return max(retry_after, 24 * 3600)
-    if consecutive == 2:
-        return max(retry_after, 4 * 3600)
-    return max(retry_after, 1 * 3600)
+        base = 24 * 3600      # 24 ч
+    elif consecutive == 2:
+        base = 2 * 3600       # 2 ч
+    else:
+        base = 30 * 60        # 30 мин
+
+    # Доверяем Retry-After, если он больше базового, но не больше 24 ч
+    final = max(retry_after, base)
+    final = min(final, 24 * 3600)   # потолок — 24 ч
+    return final
 
 
 def main():
