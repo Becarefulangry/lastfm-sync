@@ -11,11 +11,11 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '25'))
-RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '10.0'))
+BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '100'))
+RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '15.0'))  # безопаснее 10
 MAX_RETRIES = 3
 STATE_FILE = "backfill_state.json"
-INITIAL_CURSOR = 999_999_999   # больше любого реального id, начинаем сверху
+INITIAL_CURSOR = 999_999_999
 # =====================
 
 DB_CONFIG = {
@@ -79,10 +79,11 @@ def _try_query(headers, q, artist, track_name):
             time.sleep(2 ** attempt); continue
 
         if r.status_code == 429:
-            ra = r.headers.get('Retry-After')
-            try: ra = int(ra) if ra else 3600
+            ra_header = r.headers.get('Retry-After')
+            try: ra = int(ra_header) if ra_header else 3600
             except (ValueError, TypeError): ra = 3600
             return None, ('ban', ra)
+
         if r.status_code == 401: return None, ('auth', None)
         if r.status_code in (502, 503, 504):
             time.sleep(2 ** attempt); continue
@@ -137,7 +138,8 @@ def search_track(token, artist, track_name):
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding='utf-8') as f: return json.load(f)
-    return {'last_id': 0, 'consecutive_429s': 0, 'total_processed': 0, 'last_run_at': None}
+    return {'last_id': 0, 'consecutive_429s': 0, 'total_processed': 0,
+            'last_run_at': None, 'ban_until': None}
 
 
 def save_state(state):
@@ -159,11 +161,6 @@ def get_token():
 
 
 def fetch_batch(cursor, limit):
-    """
-    От свежих к старым. Берём группы с MAX(id) < cursor,
-    сортируем по MAX(id) DESC — самые свежие первыми.
-    Каждая группа попадает в выборку ровно один раз.
-    """
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     cur.execute("""
@@ -183,7 +180,6 @@ def fetch_batch(cursor, limit):
 
 
 def update_batch(artist, track, meta):
-    """COALESCE не перезаписывает уже найденное (release_year, isrc и т.д.)."""
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     try:
@@ -205,6 +201,21 @@ def update_batch(artist, track, meta):
         cur.close(); conn.close()
 
 
+def _compute_backoff_seconds(consecutive: int, retry_after: int) -> int:
+    """
+    Exponential backoff:
+      consecutive=1 → max(retry_after, 1h)
+      consecutive=2 → max(retry_after, 4h)
+      consecutive>=3 → max(retry_after, 24h)
+    Доверяем Retry-After от Spotify, если он больше нашего backoff.
+    """
+    if consecutive >= 3:
+        return max(retry_after, 24 * 3600)
+    if consecutive == 2:
+        return max(retry_after, 4 * 3600)
+    return max(retry_after, 1 * 3600)
+
+
 def main():
     print("=" * 60)
     print("BACKFILL SPOTIFY METADATA (2026 → 2010, группировка по artist+track)")
@@ -213,13 +224,26 @@ def main():
     state = load_state()
     now = datetime.now(timezone.utc)
 
-    if state.get('consecutive_429s', 0) > 0 and state.get('last_run_at'):
-        last_run = datetime.fromisoformat(state['last_run_at'].replace('Z', '+00:00'))
-        elapsed_since = (now - last_run).total_seconds()
-        if elapsed_since < 3600:
-            print(f"🚫 Recent 429 (consecutive={state['consecutive_429s']}). "
-                  f"Прошло {elapsed_since/60:.1f} мин. Пропускаем.")
+    # === BAN CHECK (exponential backoff) ===
+    ban_until_str = state.get('ban_until')
+    if ban_until_str:
+        try:
+            ban_until = datetime.fromisoformat(ban_until_str.replace('Z', '+00:00'))
+        except (ValueError, TypeError):
+            ban_until = None
+
+        if ban_until and ban_until > now:
+            rem = (ban_until - now).total_seconds()
+            print(f"🚫 BAN ACTIVE до {ban_until.isoformat()} "
+                  f"(осталось {rem/3600:.1f}ч, "
+                  f"consecutive={state.get('consecutive_429s', 0)})")
+            print(f"   Пропускаем. total_processed={state.get('total_processed', 0)}")
             return
+        else:
+            # Бан истёк — чистим, но consecutive_429s НЕ сбрасываем
+            # (сбросится только после чистого прогона)
+            state['ban_until'] = None
+            save_state(state)
 
     cursor = state.get('last_id', 0)
     if cursor == 0:
@@ -235,7 +259,7 @@ def main():
 
     rows = fetch_batch(cursor, BATCH_SIZE)
     if not rows:
-        print("📭 Больше нет групп без track_id — сбрасываю cursor в начало (новый круг)")
+        print("📭 Больше нет групп без track_id — сбрасываю cursor в начало")
         state['last_id'] = 0
         state['last_run_at'] = now.isoformat()
         save_state(state)
@@ -248,18 +272,27 @@ def main():
     found_rows = 0
     found_groups = 0
     banned = False
+    retry_after_from_spotify = None
 
     for max_id, artist, track in rows:
         status, payload = search_track(token, artist, track)
 
         if status == 'ban':
-            ra = payload
+            retry_after_from_spotify = payload
             state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
+            n = state['consecutive_429s']
+
+            ban_sec = _compute_backoff_seconds(n, retry_after_from_spotify)
+            ban_until = now + timedelta(seconds=ban_sec)
+            state['ban_until'] = ban_until.isoformat()
             state['last_run_at'] = now.isoformat()
             save_state(state)
-            print(f"🚫 429. Групп обработано: {processed_groups}. "
-                  f"consecutive_429s={state['consecutive_429s']}")
-            banned = True; break
+
+            print(f"🚫 429 (consecutive={n}, Spotify Retry-After={retry_after_from_spotify}s). "
+                  f"BAN на {ban_sec/3600:.1f}ч до {state['ban_until']}")
+            print(f"   Групп обработано до бана: {processed_groups}")
+            banned = True
+            break
 
         if status == 'auth':
             print(f"❌ 401 — refresh_token протух"); break
@@ -274,7 +307,7 @@ def main():
                 continue
 
         processed_groups += 1
-        state['last_id'] = max_id   # курсор двигается вниз
+        state['last_id'] = max_id
         state['total_processed'] = state.get('total_processed', 0) + 1
 
         if processed_groups % 10 == 0:
@@ -282,8 +315,11 @@ def main():
             print(f"   ... {processed_groups} групп, {found_groups} найдено "
                   f"({found_rows} строк)", flush=True)
 
+    # Сбрасываем счётчик 429 ТОЛЬКО после чистого прогона
     if not banned:
         state['consecutive_429s'] = 0
+        state['ban_until'] = None
+
     state['last_run_at'] = now.isoformat()
     save_state(state)
 
@@ -291,6 +327,8 @@ def main():
     print(f"   Найдено: {found_groups} групп ({found_rows} строк обновлено)")
     print(f"   total_processed (групп за всё время): {state['total_processed']}")
     print(f"   Новый cursor: {state['last_id']}")
+    if state.get('ban_until'):
+        print(f"   ⚠️ ban_until: {state['ban_until']}")
 
 
 if __name__ == '__main__':

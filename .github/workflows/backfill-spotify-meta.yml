@@ -10,7 +10,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     permissions:
       contents: read
@@ -49,7 +49,7 @@ jobs:
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
         SPOTIFY_BATCH_SIZE: "100"
-        SPOTIFY_RATE_LIMIT: "10.0"
+        SPOTIFY_RATE_LIMIT: "15.0"
       run: python backfill_spotify_meta.py
 
     - name: Save Spotify backfill state (v4)
