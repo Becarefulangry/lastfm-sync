@@ -11,8 +11,8 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '100'))
-RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '15.0'))  # безопаснее 10
+BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '50'))
+RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '25.0'))
 MAX_RETRIES = 3
 STATE_FILE = "backfill_state.json"
 INITIAL_CURSOR = 999_999_999
