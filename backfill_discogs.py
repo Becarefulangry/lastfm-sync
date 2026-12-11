@@ -4,6 +4,7 @@ import json
 import time
 import requests
 import psycopg2
+from psycopg2.extras import execute_values
 from unidecode import unidecode
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
@@ -14,9 +15,11 @@ load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 BATCH_SIZE = 600
 RATE_LIMIT = 1.8
 MAX_RETRIES = 3
-CHUNK = 500
 KEY_PREFIX = "album|"
-WRITE_SQL = os.environ.get('WRITE_SQL', '0') == '1'   # по умолчанию off
+DB_BATCH_SIZE = 500         # размер batch UPDATE в reconcile
+DB_BATCH_MAIN = 100         # размер batch UPDATE в main loop
+RECONCILE_BUDGET_SEC = 240  # 4 min на reconcile, иначе offset
+WRITE_SQL = os.environ.get('WRITE_SQL', '0') == '1'
 # =====================
 
 _REQ_STATS = {
@@ -76,15 +79,12 @@ def _norm(s):
     if not s: return ""
     return re.sub(r'[^a-z0-9]', '', unidecode(str(s)).lower().strip())
 
-
 def _is_match(combined_title, artist, album):
     c = _norm(combined_title)
     na = _norm(artist)
     nal = _norm(album)
-    if not c or not na or not nal:
-        return False
+    if not c or not na or not nal: return False
     return na in c and nal in c
-
 
 def _parse_year(y):
     if y is None: return None
@@ -103,8 +103,7 @@ def _search_q(artist, album, type_param=None):
         'User-Agent': DISCOGS_UA,
     }
     params = {'q': f'{artist} {album}', 'per_page': 100}
-    if type_param:
-        params['type'] = type_param
+    if type_param: params['type'] = type_param
 
     for attempt in range(MAX_RETRIES):
         start = time.time()
@@ -124,8 +123,7 @@ def _search_q(artist, album, type_param=None):
             try: ra = int(ra) if ra else 60
             except (ValueError, TypeError): ra = 60
             return None, ('ban', ra)
-        if r.status_code in (401, 403):
-            return None, ('auth', None)
+        if r.status_code in (401, 403): return None, ('auth', None)
         if r.status_code in (500, 502, 503, 504):
             time.sleep(2 ** attempt); continue
         if r.status_code != 200:
@@ -138,16 +136,13 @@ def _search_q(artist, album, type_param=None):
 
     return None, ('network', None)
 
-
 def _extract_min_year(results, artist, album):
     years = []
     for item in results:
-        if not _is_match(item.get('title', ''), artist, album):
-            continue
+        if not _is_match(item.get('title', ''), artist, album): continue
         y = _parse_year(item.get('year'))
         if y: years.append(y)
     return min(years) if years else None
-
 
 def find_year(artist, album):
     results, err = _search_q(artist, album, type_param='master')
@@ -171,9 +166,9 @@ def load_state():
             return json.load(f)
     return {
         'ban_until': None, 'last_id': 0, 'consecutive_429s': 0,
-        'total_processed': 0, 'last_run_at': None, 'v2_reconciled': False,
+        'total_processed': 0, 'last_run_at': None,
+        'v2_reconciled': False, 'reconcile_offset': 0,
     }
-
 
 def save_state(state):
     tmp = STATE_FILE + '.tmp'
@@ -181,13 +176,11 @@ def save_state(state):
         json.dump(state, f, indent=2)
     os.replace(tmp, STATE_FILE)
 
-
 def load_cache():
     if os.path.exists(CACHE_FILE):
         with open(CACHE_FILE, encoding='utf-8') as f:
             return json.load(f)
     return {}
-
 
 def save_cache(cache):
     tmp = CACHE_FILE + '.tmp'
@@ -196,37 +189,51 @@ def save_cache(cache):
     os.replace(tmp, CACHE_FILE)
 
 
-# ===== DIRECT UPDATE =====
+# ===== BATCH UPDATE (критично для производительности) =====
 
-def apply_year_direct(update_conn, artist, album, year, retries=3):
+def apply_years_batch(conn, pairs_chunk):
     """
-    UPDATE напрямую в Supabase. Идемпотентно (WHERE release_year IS NULL).
-    Возвращает rowcount (0 если ничего не обновлено, -1 при persistent failure).
+    Батч UPDATE — один запрос на 500 пар.
+    Postgres делает hash join: tmp_years(500) × scrobbles(168k NULL).
+    ~1-2 сек вместо ~10 мин для per-pair UPDATE.
     """
-    if year is None:
+    if not pairs_chunk:
         return 0
-    for attempt in range(retries):
-        try:
-            with update_conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE public.scrobbles
-                    SET release_year = %s
-                    WHERE artist = %s AND album = %s AND release_year IS NULL
-                """, (year, artist, album))
-                n = cur.rowcount
-            update_conn.commit()
-            return n
-        except Exception as e:
-            try: update_conn.rollback()
-            except Exception: pass
-            if attempt < retries - 1:
-                time.sleep(2 ** attempt)
-                continue
-            return -1
-    return -1
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS tmp_years "
+            "(artist TEXT, album TEXT, year INT)"
+        )
+        cur.execute("TRUNCATE tmp_years")
+        execute_values(
+            cur,
+            "INSERT INTO tmp_years (artist, album, year) VALUES %s",
+            pairs_chunk,
+            page_size=500,
+        )
+        cur.execute("""
+            UPDATE public.scrobbles s
+            SET release_year = t.year
+            FROM tmp_years t
+            WHERE s.artist = t.artist
+              AND s.album = t.album
+              AND s.release_year IS NULL
+        """)
+        n = cur.rowcount
+        conn.commit()
+        return n
+    except Exception as e:
+        try: conn.rollback()
+        except Exception: pass
+        print(f"   ⚠️ Batch UPDATE failed: {e}", flush=True)
+        return -1
+    finally:
+        if cur: cur.close()
 
 
-# ===== SQL EXPORT (опционально, для audit) =====
+# ===== SQL EXPORT (опционально, audit) =====
 
 def sql_escape(s):
     s = (s or '')
@@ -237,9 +244,7 @@ def sql_escape(s):
     s = s.replace('\x00', '')
     return s
 
-
 def write_sql_chunks(cache):
-    """Опциональный экспорт в SQL-файлы (WRITE_SQL=1)."""
     rows = []
     for key, year in cache.items():
         if year is None or not key.startswith(KEY_PREFIX): continue
@@ -251,8 +256,8 @@ def write_sql_chunks(cache):
         if f.startswith(os.path.basename(SQL_PREFIX)):
             os.remove(os.path.join(BASE_DIR, f))
     n_files = 0
-    for i in range(0, len(rows), CHUNK):
-        chunk = rows[i:i + CHUNK]
+    for i in range(0, len(rows), 500):
+        chunk = rows[i:i + 500]
         path = f"{SQL_PREFIX}_{n_files + 1:03d}.sql"
         with open(path, 'w', encoding='utf-8') as f:
             f.write(f"-- Chunk {n_files + 1}, rows: {len(chunk)}\n")
@@ -260,7 +265,8 @@ def write_sql_chunks(cache):
             f.write("CREATE TEMP TABLE IF NOT EXISTS tmp_years (artist TEXT, album TEXT, year INT);\n")
             f.write("TRUNCATE tmp_years;\n")
             values = ",\n".join(
-                f"  ('{sql_escape(a)}', '{sql_escape(al)}', {y})" for a, al, y in chunk
+                f"  ('{sql_escape(a)}', '{sql_escape(al)}', {y})"
+                for a, al, y in chunk
             )
             f.write("INSERT INTO tmp_years (artist, album, year) VALUES\n")
             f.write(values + ";\n")
@@ -291,16 +297,80 @@ def fetch_batch(last_id, limit):
         LIMIT %s
     """, (last_id, limit))
     rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    cur.close(); conn.close()
     return rows
+
+
+# ===== RECONCILE (incremental, с бюджетом) =====
+
+def run_reconcile(conn, cache, state):
+    """Применяет накопленный cache в DB. Инкрементально, с бюджетом времени."""
+    if state.get('v2_reconciled'):
+        return 0
+
+    print("📦 One-time reconcile: applying cached years to DB (batch)...")
+    all_pairs = sorted([
+        (k, v) for k, v in cache.items()
+        if v is not None and k.startswith(KEY_PREFIX)
+    ])
+
+    if not all_pairs:
+        state['v2_reconciled'] = True
+        save_state(state)
+        print("   ✅ Reconcile skipped (cache empty)")
+        return 0
+
+    offset = state.get('reconcile_offset', 0)
+    if offset >= len(all_pairs):
+        offset = 0
+    print(f"   pairs: {len(all_pairs)}, offset: {offset}")
+
+    started = time.time()
+    total_rows = 0
+    total_pairs = 0
+    failed = 0
+
+    for i in range(offset, len(all_pairs), DB_BATCH_SIZE):
+        if time.time() - started > RECONCILE_BUDGET_SEC:
+            print(f"   ⏸️ Budget exhausted at offset {i}, "
+                  f"saved for next run ({total_rows} rows applied so far)", flush=True)
+            state['reconcile_offset'] = i
+            save_state(state)
+            return total_rows
+
+        chunk = all_pairs[i:i + DB_BATCH_SIZE]
+        pairs_to_apply = []
+        for key, year in chunk:
+            parts = key[len(KEY_PREFIX):].split('|', 1)
+            if len(parts) == 2:
+                pairs_to_apply.append((parts[0], parts[1], year))
+
+        n = apply_years_batch(conn, pairs_to_apply)
+        if n < 0:
+            failed += 1
+        else:
+            total_rows += n
+        total_pairs += len(pairs_to_apply)
+
+        if (i // DB_BATCH_SIZE) % 5 == 0:
+            print(f"   ... {i + len(chunk)}/{len(all_pairs)} pairs, "
+                  f"{total_rows} rows applied (batch {i//DB_BATCH_SIZE + 1})",
+                  flush=True)
+
+    # Все пары обработаны
+    state['v2_reconciled'] = True
+    state['reconcile_offset'] = 0
+    save_state(state)
+    print(f"   ✅ Reconcile COMPLETE: {total_pairs} pairs, {total_rows} rows "
+          f"({failed} batches failed)", flush=True)
+    return total_rows
 
 
 # ===== MAIN =====
 
 def main():
     print("=" * 60)
-    print("BACKFILL DISCOGS YEARS (q-based, master-first, direct UPDATE)")
+    print("BACKFILL DISCOGS YEARS (q-based, master-first, batch UPDATE)")
     print("=" * 60)
 
     _REQ_STATS['count'] = 0
@@ -321,33 +391,11 @@ def main():
             return
 
     cache = load_cache()
-
     update_conn = psycopg2.connect(**DB_CONFIG)
 
     try:
-        # === ONE-TIME RECONCILE (применяем всё накопленное в кэше) ===
-        if not state.get('v2_reconciled'):
-            print("📦 One-time reconcile: applying cached years to DB...")
-            rec_applied = 0
-            rec_pairs = 0
-            rec_failed = 0
-            for key, year in cache.items():
-                if year is None or not key.startswith(KEY_PREFIX):
-                    continue
-                parts = key[len(KEY_PREFIX):].split('|', 1)
-                if len(parts) != 2:
-                    continue
-                artist, album = parts
-                n = apply_year_direct(update_conn, artist, album, year)
-                if n > 0: rec_applied += n
-                elif n == -1: rec_failed += 1
-                rec_pairs += 1
-                if rec_pairs % 500 == 0:
-                    print(f"   ... {rec_pairs} pairs, {rec_applied} rows applied", flush=True)
-            print(f"   ✅ Reconciled {rec_applied} rows from {rec_pairs} pairs ({rec_failed} failed)")
-            if rec_failed == 0:
-                state['v2_reconciled'] = True
-            save_state(state)
+        # === RECONCILE (incremental) ===
+        run_reconcile(update_conn, cache, state)
 
         # === MAIN LOOP ===
         rows = fetch_batch(state.get('last_id', 0), BATCH_SIZE)
@@ -359,7 +407,7 @@ def main():
                 write_sql_chunks(cache)
             return
 
-        print(f"🎯 Обрабатываю {len(rows)} пар (last_id={state.get('last_id', 0)})")
+        print(f"\n🎯 Обрабатываю {len(rows)} пар (last_id={state.get('last_id', 0)})")
         print(f"   Ожидаемое время: ~{len(rows) * RATE_LIMIT * 1.4 / 60:.1f} мин")
         print(f"📂 Кэш: {len(cache)} записей, "
               f"с годом: {sum(1 for v in cache.values() if v is not None)}")
@@ -370,6 +418,8 @@ def main():
         update_fails = 0
         banned = False
         max_id = state.get('last_id', 0)
+
+        found_batch = []  # (artist, album, year) — flush в DB каждые 100
 
         for min_id, artist, album in rows:
             key = f"{KEY_PREFIX}{artist}|{album}"
@@ -392,26 +442,25 @@ def main():
                     ban_until = now + timedelta(seconds=ban_seconds)
                     state['ban_until'] = ban_until.isoformat()
                     save_state(state); save_cache(cache)
-                    print(f"🚫 429. BAN до {ban_until.isoformat()}. Обработано: {processed}", flush=True)
+                    print(f"🚫 429. BAN до {ban_until.isoformat()}. "
+                          f"Обработано: {processed}", flush=True)
                     banned = True
                     break
                 if code == 'auth':
                     print(f"❌ 401/403 — токен неверный", flush=True)
                     break
                 if code == 'network':
-                    # 3 таймаута подряд — останавливаемся, next run повторит
                     print(f"⚠️ Network error on {artist} — {album}, stopping", flush=True)
                     break
 
-            # Direct UPDATE
             if year is not None:
                 found += 1
-                n = apply_year_direct(update_conn, artist, album, year)
-                if n > 0:
-                    found_rows += n
-                elif n == -1:
-                    update_fails += 1
-                    print(f"   ⚠️ UPDATE failed for {artist} — {album} (cached)", flush=True)
+                found_batch.append((artist, album, year))
+                if len(found_batch) >= DB_BATCH_MAIN:
+                    n = apply_years_batch(update_conn, found_batch)
+                    if n > 0: found_rows += n
+                    elif n == -1: update_fails += 1
+                    found_batch = []
 
             cache[key] = year
             processed += 1
@@ -427,12 +476,14 @@ def main():
                 print(f"   ... {processed} обработано, {found} найдено, "
                       f"{found_rows} строк обновлено{rate_info}", flush=True)
 
+        # Финальный flush found_batch
+        if found_batch:
+            n = apply_years_batch(update_conn, found_batch)
+            if n > 0: found_rows += n
+            elif n == -1: update_fails += 1
+
         if not banned:
             state['consecutive_429s'] = 0
-
-        # Если были failures — сбрасываем флаг, чтобы реконсиляция повторилась
-        if update_fails > 0:
-            state['v2_reconciled'] = False
 
         state['last_run_at'] = now.isoformat()
         save_state(state); save_cache(cache)
@@ -448,16 +499,16 @@ def main():
         print(f"\n📊 Итог: обработано {processed}, найдено {found} пар "
               f"({found_rows} строк обновлено)")
         if update_fails > 0:
-            print(f"   ⚠️ UPDATE failures: {update_fails} (retry on next run)")
-        print(f"   total_processed за всё время: {state['total_processed']}")
+            print(f"   ⚠️ UPDATE failures: {update_fails}")
+        print(f"   total_processed: {state['total_processed']}")
         print(f"   cache: {len(cache)} записей, с годом: {total_with_year}")
         print(f"\n📈 Rate limit stats:")
         print(f"   Запросов за прогон: {_REQ_STATS['count']}")
         print(f"   Среднее время запроса: {avg_per_req:.2f} сек")
-        print(f"   Реальный RPM: {rpm:.1f} req/min (лимит Discogs: 60/min)")
+        print(f"   Реальный RPM: {rpm:.1f} req/min (лимит 60/min)")
         if _REQ_STATS['rate_remaining'] is not None:
-            print(f"   Last X-Discogs-RateLimit-Remaining: {_REQ_STATS['rate_remaining']}")
-            print(f"   Last X-Discogs-RateLimit-Used: {_REQ_STATS['rate_used']}")
+            print(f"   Last Remaining: {_REQ_STATS['rate_remaining']}")
+            print(f"   Last Used: {_REQ_STATS['rate_used']}")
 
     finally:
         try: update_conn.close()
