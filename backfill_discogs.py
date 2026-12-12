@@ -189,14 +189,10 @@ def save_cache(cache):
     os.replace(tmp, CACHE_FILE)
 
 
-# ===== BATCH UPDATE (критично для производительности) =====
+# ===== BATCH UPDATE =====
 
 def apply_years_batch(conn, pairs_chunk):
-    """
-    Батч UPDATE — один запрос на 500 пар.
-    Postgres делает hash join: tmp_years(500) × scrobbles(168k NULL).
-    ~1-2 сек вместо ~10 мин для per-pair UPDATE.
-    """
+    """Батч UPDATE — один запрос на N пар. Hash join, ~1-2 сек на 500 пар."""
     if not pairs_chunk:
         return 0
     cur = None
@@ -304,7 +300,6 @@ def fetch_batch(last_id, limit):
 # ===== RECONCILE (incremental, с бюджетом) =====
 
 def run_reconcile(conn, cache, state):
-    """Применяет накопленный cache в DB. Инкрементально, с бюджетом времени."""
     if state.get('v2_reconciled'):
         return 0
 
@@ -357,7 +352,6 @@ def run_reconcile(conn, cache, state):
                   f"{total_rows} rows applied (batch {i//DB_BATCH_SIZE + 1})",
                   flush=True)
 
-    # Все пары обработаны
     state['v2_reconciled'] = True
     state['reconcile_offset'] = 0
     save_state(state)
@@ -394,10 +388,8 @@ def main():
     update_conn = psycopg2.connect(**DB_CONFIG)
 
     try:
-        # === RECONCILE (incremental) ===
         run_reconcile(update_conn, cache, state)
 
-        # === MAIN LOOP ===
         rows = fetch_batch(state.get('last_id', 0), BATCH_SIZE)
         if not rows:
             print("📭 Больше нет пар без release_year — сбрасываю last_id=0")
@@ -419,7 +411,7 @@ def main():
         banned = False
         max_id = state.get('last_id', 0)
 
-        found_batch = []  # (artist, album, year) — flush в DB каждые 100
+        found_batch = []  # (artist, album, year) — flush в DB каждые DB_BATCH_MAIN
 
         for min_id, artist, album in rows:
             key = f"{KEY_PREFIX}{artist}|{album}"
@@ -473,10 +465,11 @@ def main():
                 rate_info = ""
                 if _REQ_STATS['rate_remaining'] is not None:
                     rate_info = f" | rate: {_REQ_STATS['rate_remaining']} left"
+                # ПАТЧ 1: показываем буфер (сколько ещё не записано в БД)
                 print(f"   ... {processed} обработано, {found} найдено, "
-                      f"{found_rows} строк обновлено{rate_info}", flush=True)
+                      f"{found_rows} строк обновлено, "
+                      f"{len(found_batch)} в буфере{rate_info}", flush=True)
 
-        # Финальный flush found_batch
         if found_batch:
             n = apply_years_batch(update_conn, found_batch)
             if n > 0: found_rows += n
@@ -500,8 +493,9 @@ def main():
               f"({found_rows} строк обновлено)")
         if update_fails > 0:
             print(f"   ⚠️ UPDATE failures: {update_fails}")
-        print(f"   total_processed: {state['total_processed']}")
-        print(f"   cache: {len(cache)} записей, с годом: {total_with_year}")
+        # ПАТЧ 2: вместо total_processed (сбивает) — cache_size
+        print(f"   cache: {len(cache)} записей (всего), "
+              f"с годом: {total_with_year}")
         print(f"\n📈 Rate limit stats:")
         print(f"   Запросов за прогон: {_REQ_STATS['count']}")
         print(f"   Среднее время запроса: {avg_per_req:.2f} сек")
