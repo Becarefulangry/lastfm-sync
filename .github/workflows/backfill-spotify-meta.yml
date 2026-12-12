@@ -40,9 +40,9 @@ jobs:
     - name: Run Spotify backfill
       env:
         USE_SUPABASE: "true"
-        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
-        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_BACKFILL_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_BACKFILL_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_BACKFILL_REFRESH_TOKEN }}
         SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
         SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
