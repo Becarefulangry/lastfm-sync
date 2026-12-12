@@ -15,7 +15,9 @@ BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '50'))
 RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '25.0'))
 MAX_RETRIES = 3
 STATE_FILE = "backfill_state.json"
+NOTFOUND_FILE = "spotify_notfound_cache.json"
 INITIAL_CURSOR = 999_999_999
+NOTFOUND_TTL_DAYS = int(os.environ.get('NOTFOUND_TTL_DAYS', '30'))
 # =====================
 
 DB_CONFIG = {
@@ -79,11 +81,10 @@ def _try_query(headers, q, artist, track_name):
             time.sleep(2 ** attempt); continue
 
         if r.status_code == 429:
-            ra_header = r.headers.get('Retry-After')
-            try: ra = int(ra_header) if ra_header else 3600
+            ra = r.headers.get('Retry-After')
+            try: ra = int(ra) if ra else 3600
             except (ValueError, TypeError): ra = 3600
             return None, ('ban', ra)
-
         if r.status_code == 401: return None, ('auth', None)
         if r.status_code in (502, 503, 504):
             time.sleep(2 ** attempt); continue
@@ -135,6 +136,8 @@ def search_track(token, artist, track_name):
     return ('ok', None)
 
 
+# ===== STATE =====
+
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding='utf-8') as f: return json.load(f)
@@ -148,6 +151,45 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
+# ===== NOT-FOUND CACHE =====
+
+def load_notfound():
+    if os.path.exists(NOTFOUND_FILE):
+        try:
+            with open(NOTFOUND_FILE, encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def save_notfound(cache):
+    tmp = NOTFOUND_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(cache, f, ensure_ascii=False)
+    os.replace(tmp, NOTFOUND_FILE)
+
+
+def _notfound_expired(ts_str, now):
+    """TTL проверка: True если запись старая и её надо проверить заново."""
+    if not ts_str:
+        return True
+    try:
+        ts = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
+        return (now - ts).days >= NOTFOUND_TTL_DAYS
+    except Exception:
+        return True
+
+
+def _notfound_active(notfound, key, now):
+    """True если пара в cache и НЕ истекла (можно пропустить API)."""
+    if key not in notfound:
+        return False
+    return not _notfound_expired(notfound[key], now)
+
+
+# ===== SPOTIFY AUTH =====
+
 def get_token():
     r = requests.post(
         "https://accounts.spotify.com/api/token",
@@ -159,6 +201,8 @@ def get_token():
     r.raise_for_status()
     return r.json()["access_token"]
 
+
+# ===== DB =====
 
 def fetch_batch(cursor, limit):
     conn = psycopg2.connect(**DB_CONFIG)
@@ -201,57 +245,37 @@ def update_batch(artist, track, meta):
         cur.close(); conn.close()
 
 
-def _compute_backoff_seconds(consecutive: int, retry_after: int) -> int:
-    """
-    Exponential backoff, но с доверием Retry-After от Spotify.
-    
-    - consecutive=1 → max(retry_after, 30 мин)
-    - consecutive=2 → max(retry_after, 2 ч)
-    - consecutive>=3 → max(retry_after, 24 ч), но не больше 24 ч
-    
-    Spotify обычно возвращает Retry-After в секундах (16339s ≈ 4.5ч).
-    Если Retry-After больше нашего backoff — доверяем Spotify.
-    """
-    # Базовый backoff по количеству подряд 429
-    if consecutive >= 3:
-        base = 24 * 3600      # 24 ч
-    elif consecutive == 2:
-        base = 2 * 3600       # 2 ч
-    else:
-        base = 30 * 60        # 30 мин
+def _compute_backoff_seconds(consecutive, retry_after):
+    if consecutive >= 3: base = 24 * 3600
+    elif consecutive == 2: base = 2 * 3600
+    else: base = 30 * 60
+    return min(max(retry_after, base), 24 * 3600)
 
-    # Доверяем Retry-After, если он больше базового, но не больше 24 ч
-    final = max(retry_after, base)
-    final = min(final, 24 * 3600)   # потолок — 24 ч
-    return final
 
+# ===== MAIN =====
 
 def main():
     print("=" * 60)
-    print("BACKFILL SPOTIFY METADATA (2026 → 2010, группировка по artist+track)")
+    print("BACKFILL SPOTIFY METADATA (2026 → 2010, not-found cache)")
     print("=" * 60)
 
     state = load_state()
+    notfound = load_notfound()
     now = datetime.now(timezone.utc)
 
-    # === BAN CHECK (exponential backoff) ===
-    ban_until_str = state.get('ban_until')
-    if ban_until_str:
+    # Ban check
+    if state.get('ban_until'):
         try:
-            ban_until = datetime.fromisoformat(ban_until_str.replace('Z', '+00:00'))
+            bu = datetime.fromisoformat(state['ban_until'].replace('Z', '+00:00'))
         except (ValueError, TypeError):
-            ban_until = None
-
-        if ban_until and ban_until > now:
-            rem = (ban_until - now).total_seconds()
-            print(f"🚫 BAN ACTIVE до {ban_until.isoformat()} "
-                  f"(осталось {rem/3600:.1f}ч, "
-                  f"consecutive={state.get('consecutive_429s', 0)})")
+            bu = None
+        if bu and bu > now:
+            rem = (bu - now).total_seconds()
+            print(f"🚫 BAN ACTIVE до {bu.isoformat()} "
+                  f"(осталось {rem/3600:.1f}ч, consecutive={state.get('consecutive_429s', 0)})")
             print(f"   Пропускаем. total_processed={state.get('total_processed', 0)}")
             return
         else:
-            # Бан истёк — чистим, но consecutive_429s НЕ сбрасываем
-            # (сбросится только после чистого прогона)
             state['ban_until'] = None
             save_state(state)
 
@@ -261,6 +285,9 @@ def main():
         print(f"🔝 Начинаем с самых свежих (cursor={cursor})")
     else:
         print(f"🔽 Продолжаем вниз (cursor={cursor})")
+
+    # Not-found cache stats
+    print(f"📂 Not-found cache: {len(notfound)} записей (TTL {NOTFOUND_TTL_DAYS} дней)")
 
     try:
         token = get_token()
@@ -276,36 +303,51 @@ def main():
         return
 
     print(f"🎯 Обрабатываю {len(rows)} групп (cursor={cursor})")
-    print(f"   Ожидаемое время: ~{len(rows) * RATE_LIMIT * 1.3 / 60:.1f} мин")
 
-    processed_groups = 0
-    found_rows = 0
+    api_processed = 0
+    excluded = 0
     found_groups = 0
+    found_rows = 0
     banned = False
     retry_after_from_spotify = None
+    total_progress = 0
 
     for max_id, artist, track in rows:
+        key = f"{artist}|{track}"
+
+        # === skip если в not-found cache ===
+        if _notfound_active(notfound, key, now):
+            excluded += 1
+            total_progress += 1
+            state['last_id'] = max_id
+            if total_progress % 25 == 0:
+                print(f"   ... {total_progress}/{len(rows)} pairs, "
+                      f"{api_processed} API, {excluded} excluded, "
+                      f"{found_groups} found", flush=True)
+            continue
+
+        # === API call ===
         status, payload = search_track(token, artist, track)
 
         if status == 'ban':
             retry_after_from_spotify = payload
             state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
             n = state['consecutive_429s']
-
             ban_sec = _compute_backoff_seconds(n, retry_after_from_spotify)
             ban_until = now + timedelta(seconds=ban_sec)
             state['ban_until'] = ban_until.isoformat()
             state['last_run_at'] = now.isoformat()
-            save_state(state)
-
-            print(f"🚫 429 (consecutive={n}, Spotify Retry-After={retry_after_from_spotify}s). "
-                  f"BAN на {ban_sec/3600:.1f}ч до {state['ban_until']}")
-            print(f"   Групп обработано до бана: {processed_groups}")
+            save_state(state); save_notfound(notfound)
+            print(f"🚫 429 (consecutive={n}, Retry-After={retry_after_from_spotify}s). "
+                  f"BAN {ban_sec/3600:.1f}ч")
+            print(f"   API до бана: {api_processed}, excluded: {excluded}")
             banned = True
             break
 
         if status == 'auth':
             print(f"❌ 401 — refresh_token протух"); break
+
+        api_processed += 1
 
         if status == 'ok' and payload:
             try:
@@ -313,29 +355,34 @@ def main():
                 found_rows += n
                 found_groups += 1
             except Exception as e:
-                print(f"⚠️ Ошибка UPDATE ({artist} — {track}): {e}")
-                continue
+                print(f"⚠️ UPDATE failed ({artist} — {track}): {e}")
+        elif status == 'ok' and not payload:
+            # NOT FOUND → в cache
+            notfound[key] = now.isoformat()
 
-        processed_groups += 1
+        total_progress += 1
         state['last_id'] = max_id
         state['total_processed'] = state.get('total_processed', 0) + 1
 
-        if processed_groups % 10 == 0:
-            save_state(state)
-            print(f"   ... {processed_groups} групп, {found_groups} найдено "
-                  f"({found_rows} строк)", flush=True)
+        if total_progress % 25 == 0:
+            save_state(state); save_notfound(notfound)
+            print(f"   ... {total_progress}/{len(rows)} pairs, "
+                  f"{api_processed} API, {excluded} excluded, "
+                  f"{found_groups} found ({found_rows} строк)", flush=True)
 
-    # Сбрасываем счётчик 429 ТОЛЬКО после чистого прогона
     if not banned:
         state['consecutive_429s'] = 0
         state['ban_until'] = None
 
     state['last_run_at'] = now.isoformat()
-    save_state(state)
+    save_state(state); save_notfound(notfound)
 
-    print(f"\n📊 Итог: {processed_groups} групп обработано")
-    print(f"   Найдено: {found_groups} групп ({found_rows} строк обновлено)")
-    print(f"   total_processed (групп за всё время): {state['total_processed']}")
+    print(f"\n📊 Итог: {total_progress} групп обработано")
+    print(f"   API запросов: {api_processed}")
+    print(f"   Excluded (notfound cache): {excluded}")
+    print(f"   Найдено: {found_groups} групп ({found_rows} строк)")
+    print(f"   total_processed: {state['total_processed']}")
+    print(f"   notfound cache: {len(notfound)} записей")
     print(f"   Новый cursor: {state['last_id']}")
     if state.get('ban_until'):
         print(f"   ⚠️ ban_until: {state['ban_until']}")
