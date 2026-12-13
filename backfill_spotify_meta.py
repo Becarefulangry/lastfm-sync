@@ -2,6 +2,7 @@ import os
 import json
 import re
 import time
+import random
 import requests
 import psycopg2
 from unidecode import unidecode
@@ -11,13 +12,26 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '50'))
-RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '25.0'))
+BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '25'))
+RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '30.0'))
 MAX_RETRIES = 3
 STATE_FILE = "backfill_state.json"
 NOTFOUND_FILE = "spotify_notfound_cache.json"
 INITIAL_CURSOR = 999_999_999
 NOTFOUND_TTL_DAYS = int(os.environ.get('NOTFOUND_TTL_DAYS', '30'))
+
+# Браузерные заголовки + jitter (A/B тест)
+# 0 = старое поведение (только Authorization)
+# 1 = browser UA + Accept + Referer + jitter в sleep
+USE_BROWSER_HEADERS = os.environ.get('USE_BROWSER_HEADERS', '0') == '1'
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
+]
 # =====================
 
 DB_CONFIG = {
@@ -67,6 +81,39 @@ def _extract_meta(item):
     }
 
 
+# ===== BROWSER HEADERS + JITTER =====
+
+def _build_headers(token):
+    """Заголовки: Authorization всегда; браузерные — только при USE_BROWSER_HEADERS=1."""
+    h = {"Authorization": f"Bearer {token}"}
+    if USE_BROWSER_HEADERS:
+        h.update({
+            "User-Agent": random.choice(USER_AGENTS),
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://open.spotify.com/",
+            "Origin": "https://open.spotify.com",
+        })
+    return h
+
+
+def _jitter_sleep(base_seconds):
+    """
+    Пауза между запросами.
+    USE_BROWSER_HEADERS=0 → ровно base (старое поведение, A/B baseline)
+    USE_BROWSER_HEADERS=1 → base * uniform(0.7, 1.5), минимум 1 сек
+    """
+    if base_seconds <= 0:
+        return
+    if not USE_BROWSER_HEADERS:
+        time.sleep(base_seconds)
+        return
+    jittered = base_seconds * random.uniform(0.7, 1.5)
+    time.sleep(max(1.0, jittered))
+
+
+# ===== SPOTIFY SEARCH =====
+
 def _try_query(headers, q, artist, track_name):
     for attempt in range(MAX_RETRIES):
         start = time.time()
@@ -102,25 +149,25 @@ def _try_query(headers, q, artist, track_name):
             if _match(track_name, item.get('name', '')):
                 elapsed = time.time() - start
                 rem = RATE_LIMIT - elapsed
-                if rem > 0: time.sleep(rem)
+                _jitter_sleep(rem)
                 return _extract_meta(item), None
 
         if len(candidates) == 1:
             elapsed = time.time() - start
             rem = RATE_LIMIT - elapsed
-            if rem > 0: time.sleep(rem)
+            _jitter_sleep(rem)
             return _extract_meta(candidates[0]), None
 
         elapsed = time.time() - start
         rem = RATE_LIMIT - elapsed
-        if rem > 0: time.sleep(rem)
+        _jitter_sleep(rem)
         return None, None
 
     return None, ('network', None)
 
 
 def search_track(token, artist, track_name):
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = _build_headers(token)
     queries = []
     if _norm(track_name) or _norm(artist):
         queries.append(f'artist:"{artist}" track:"{track_name}"')
@@ -171,9 +218,7 @@ def save_notfound(cache):
 
 
 def _notfound_expired(ts_str, now):
-    """TTL проверка: True если запись старая и её надо проверить заново."""
-    if not ts_str:
-        return True
+    if not ts_str: return True
     try:
         ts = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
         return (now - ts).days >= NOTFOUND_TTL_DAYS
@@ -182,20 +227,23 @@ def _notfound_expired(ts_str, now):
 
 
 def _notfound_active(notfound, key, now):
-    """True если пара в cache и НЕ истекла (можно пропустить API)."""
-    if key not in notfound:
-        return False
+    if key not in notfound: return False
     return not _notfound_expired(notfound[key], now)
 
 
 # ===== SPOTIFY AUTH =====
 
 def get_token():
+    # Токен-эндпоинт: браузерные заголовки не нужны, но не повредят
+    h = {}
+    if USE_BROWSER_HEADERS:
+        h["User-Agent"] = random.choice(USER_AGENTS)
     r = requests.post(
         "https://accounts.spotify.com/api/token",
         data={"grant_type": "refresh_token",
               "refresh_token": os.environ["SPOTIFY_REFRESH_TOKEN"]},
         auth=(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"]),
+        headers=h,
         timeout=30,
     )
     r.raise_for_status()
@@ -257,13 +305,15 @@ def _compute_backoff_seconds(consecutive, retry_after):
 def main():
     print("=" * 60)
     print("BACKFILL SPOTIFY METADATA (2026 → 2010, not-found cache)")
+    print(f"USE_BROWSER_HEADERS = {USE_BROWSER_HEADERS} "
+          f"({'browser UA + jitter' if USE_BROWSER_HEADERS else 'baseline'})")
+    print(f"BATCH_SIZE = {BATCH_SIZE}, RATE_LIMIT = {RATE_LIMIT}s")
     print("=" * 60)
 
     state = load_state()
     notfound = load_notfound()
     now = datetime.now(timezone.utc)
 
-    # Ban check
     if state.get('ban_until'):
         try:
             bu = datetime.fromisoformat(state['ban_until'].replace('Z', '+00:00'))
@@ -286,7 +336,6 @@ def main():
     else:
         print(f"🔽 Продолжаем вниз (cursor={cursor})")
 
-    # Not-found cache stats
     print(f"📂 Not-found cache: {len(notfound)} записей (TTL {NOTFOUND_TTL_DAYS} дней)")
 
     try:
@@ -309,36 +358,33 @@ def main():
     found_groups = 0
     found_rows = 0
     banned = False
-    retry_after_from_spotify = None
     total_progress = 0
 
     for max_id, artist, track in rows:
         key = f"{artist}|{track}"
 
-        # === skip если в not-found cache ===
         if _notfound_active(notfound, key, now):
             excluded += 1
             total_progress += 1
             state['last_id'] = max_id
-            if total_progress % 25 == 0:
+            if total_progress % 10 == 0:
                 print(f"   ... {total_progress}/{len(rows)} pairs, "
                       f"{api_processed} API, {excluded} excluded, "
                       f"{found_groups} found", flush=True)
             continue
 
-        # === API call ===
         status, payload = search_track(token, artist, track)
 
         if status == 'ban':
-            retry_after_from_spotify = payload
+            retry_after = payload
             state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
             n = state['consecutive_429s']
-            ban_sec = _compute_backoff_seconds(n, retry_after_from_spotify)
+            ban_sec = _compute_backoff_seconds(n, retry_after)
             ban_until = now + timedelta(seconds=ban_sec)
             state['ban_until'] = ban_until.isoformat()
             state['last_run_at'] = now.isoformat()
             save_state(state); save_notfound(notfound)
-            print(f"🚫 429 (consecutive={n}, Retry-After={retry_after_from_spotify}s). "
+            print(f"🚫 429 (consecutive={n}, Retry-After={retry_after}s). "
                   f"BAN {ban_sec/3600:.1f}ч")
             print(f"   API до бана: {api_processed}, excluded: {excluded}")
             banned = True
@@ -357,14 +403,13 @@ def main():
             except Exception as e:
                 print(f"⚠️ UPDATE failed ({artist} — {track}): {e}")
         elif status == 'ok' and not payload:
-            # NOT FOUND → в cache
             notfound[key] = now.isoformat()
 
         total_progress += 1
         state['last_id'] = max_id
         state['total_processed'] = state.get('total_processed', 0) + 1
 
-        if total_progress % 25 == 0:
+        if total_progress % 10 == 0:
             save_state(state); save_notfound(notfound)
             print(f"   ... {total_progress}/{len(rows)} pairs, "
                   f"{api_processed} API, {excluded} excluded, "
