@@ -25,6 +25,12 @@ NOTFOUND_TTL_DAYS = int(os.environ.get('NOTFOUND_TTL_DAYS', '30'))
 # 1 = browser UA + Accept + Referer + jitter в sleep
 USE_BROWSER_HEADERS = os.environ.get('USE_BROWSER_HEADERS', '0') == '1'
 
+# Mid-run cooldown (для BATCH>=50 чтобы не долбить 27+ мин непрерывно)
+# 0 = off. COOLDOWN_AFTER=25 + BATCH=50 → 1 пауза посередине (между 25 и 26 группами).
+# COOLDOWN_AFTER=25 + BATCH=100 → 3 паузы (25, 50, 75).
+COOLDOWN_AFTER = int(os.environ.get('SPOTIFY_COOLDOWN_AFTER', '0'))
+COOLDOWN_SEC = int(os.environ.get('SPOTIFY_COOLDOWN_SEC', '300'))
+
 USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -84,7 +90,6 @@ def _extract_meta(item):
 # ===== BROWSER HEADERS + JITTER =====
 
 def _build_headers(token):
-    """Заголовки: Authorization всегда; браузерные — только при USE_BROWSER_HEADERS=1."""
     h = {"Authorization": f"Bearer {token}"}
     if USE_BROWSER_HEADERS:
         h.update({
@@ -98,11 +103,6 @@ def _build_headers(token):
 
 
 def _jitter_sleep(base_seconds):
-    """
-    Пауза между запросами.
-    USE_BROWSER_HEADERS=0 → ровно base (старое поведение, A/B baseline)
-    USE_BROWSER_HEADERS=1 → base * uniform(0.7, 1.5), минимум 1 сек
-    """
     if base_seconds <= 0:
         return
     if not USE_BROWSER_HEADERS:
@@ -234,7 +234,6 @@ def _notfound_active(notfound, key, now):
 # ===== SPOTIFY AUTH =====
 
 def get_token():
-    # Токен-эндпоинт: браузерные заголовки не нужны, но не повредят
     h = {}
     if USE_BROWSER_HEADERS:
         h["User-Agent"] = random.choice(USER_AGENTS)
@@ -308,6 +307,8 @@ def main():
     print(f"USE_BROWSER_HEADERS = {USE_BROWSER_HEADERS} "
           f"({'browser UA + jitter' if USE_BROWSER_HEADERS else 'baseline'})")
     print(f"BATCH_SIZE = {BATCH_SIZE}, RATE_LIMIT = {RATE_LIMIT}s")
+    if COOLDOWN_AFTER:
+        print(f"COOLDOWN = {COOLDOWN_SEC}s после каждых {COOLDOWN_AFTER} групп")
     print("=" * 60)
 
     state = load_state()
@@ -361,6 +362,16 @@ def main():
     total_progress = 0
 
     for max_id, artist, track in rows:
+        # Mid-run cooldown: раз в COOLDOWN_AFTER групп — пауза.
+        # Проверка в НАЧАЛЕ итерации: если уже прошли порог, спим перед следующей группой.
+        # Сохраняем state ДО сна — если процесс умрёт во время паузы,
+        # не будем переобрабатывать последние COOLDOWN_AFTER групп.
+        if COOLDOWN_AFTER and total_progress > 0 and total_progress % COOLDOWN_AFTER == 0:
+            save_state(state); save_notfound(notfound)
+            print(f"☕ Mid-run cooldown {COOLDOWN_SEC}s после {total_progress} групп",
+                  flush=True)
+            time.sleep(COOLDOWN_SEC)
+
         key = f"{artist}|{track}"
 
         if _notfound_active(notfound, key, now):
