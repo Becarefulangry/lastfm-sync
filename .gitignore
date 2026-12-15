@@ -35,7 +35,6 @@ sync_scrobbles_only.py
 backfill_track_discogs.py
 phase2_discogs_*.json
 phase2_discogs_part_*.sql
-backfill_track_musicbrainz.py
 phase2_mb_*.json
 phase2_mb_part_*.sql
 check_spotify_cooldown.py
