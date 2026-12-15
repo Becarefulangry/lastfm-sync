@@ -1,6 +1,8 @@
 name: Backfill Track MusicBrainz (Phase 2)
 
 on:
+  schedule:
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -10,7 +12,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 355  # 5ч 55м — чуть меньше 6ч лимита GitHub
+    timeout-minutes: 50
     env:
       WRITE_SQL: "0"
 
@@ -51,8 +53,9 @@ jobs:
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
         MUSICBRAINZ_USER_AGENT: "LastfmYearBackfill/1.0 (anotherchina@gmail.com)"
         MB_BATCH_SIZE: "15000"
+        MB_MAX_PAIRS: "100"
         MB_RATE_LIMIT: "1.5"
-        MB_MAX_RUNTIME_SEC: "19800"
+        MB_MAX_RUNTIME_SEC: "2700"
       run: python backfill_track_musicbrainz.py
 
     - name: Upload SQL chunks artifact (only when WRITE_SQL=1)

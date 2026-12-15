@@ -15,14 +15,15 @@ IS_GHA = os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('USE_SUPAB
 
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('MB_BATCH_SIZE', os.environ.get('TEST_LIMIT', '15000')))
+MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '100'))       # макс. новых пар с запросами к API за 1 запуск
 RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '1.5'))  # MusicBrainz: строго <= 1 req/sec, с запасом под GHA
-MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '19800'))  # 5.5 ч (запас до 6 ч лимита GHA)
+MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '3000'))  # 50 мин запас до следующего часового слота
 MAX_RETRIES = 3
 CHUNK = 500                 # размер SQL-файла при WRITE_SQL=1 (защита от обрезки в SQL Editor)
 KEY_PREFIX = "album|"
 DB_BATCH_SIZE = 500         # размер batch UPDATE в reconcile
 DB_BATCH_MAIN = 100         # размер batch UPDATE в main loop
-RECONCILE_BUDGET_SEC = 240  # бюджет времени на reconcile за один запуск
+RECONCILE_BUDGET_SEC = 180  # бюджет времени на reconcile за один запуск
 WRITE_SQL = os.environ.get('WRITE_SQL', '0') == '1'
 # =====================
 
@@ -431,7 +432,11 @@ def main():
     run_started = time.time()
     print("=" * 60, flush=True)
     print("PHASE 2: MUSICBRAINZ TRACK-BASED SEARCH (DIRECT SUPABASE UPDATE)", flush=True)
-    print(f"BATCH_SIZE={BATCH_SIZE}, RATE_LIMIT={RATE_LIMIT}s, WRITE_SQL={int(WRITE_SQL)}", flush=True)
+    print(
+        f"BATCH_SIZE={BATCH_SIZE}, MAX_PAIRS={MAX_PAIRS}, "
+        f"RATE_LIMIT={RATE_LIMIT}s, WRITE_SQL={int(WRITE_SQL)}",
+        flush=True,
+    )
     print("=" * 60, flush=True)
 
     state = load_state()
@@ -458,7 +463,12 @@ def main():
                 write_sql_chunks(cache)
             return
 
-        print(f"🎯 Обрабатываю до {len(rows)} пар (last_id={state.get('last_id', 0)})", flush=True)
+        target_count = min(len(rows), MAX_PAIRS) if MAX_PAIRS > 0 else len(rows)
+        print(
+            f"🎯 Кандидатов: {len(rows)}, лимит за запуск: {MAX_PAIRS}, "
+            f"обработаю до {target_count} новых пар (last_id={state.get('last_id', 0)})",
+            flush=True,
+        )
         print(f"📂 Кэш: {len(cache)} записей, с годом: {sum(1 for v in cache.values() if v is not None)}", flush=True)
 
         processed = found = found_rows = update_fails = api_calls = 0
@@ -467,6 +477,10 @@ def main():
         found_batch = []
 
         for min_id, artist, album, track in rows:
+            if MAX_PAIRS > 0 and processed >= MAX_PAIRS:
+                print(f"🛑 Достигнут лимит MAX_PAIRS={MAX_PAIRS} за запуск — завершаю", flush=True)
+                break
+
             if time.time() - run_started >= MAX_RUNTIME_SEC:
                 print(f"⏱️ Достигнут лимит времени {MAX_RUNTIME_SEC}s — сохраняю прогресс", flush=True)
                 break
@@ -511,7 +525,7 @@ def main():
             state['last_id'] = max_id
             state['total_processed'] = state.get('total_processed', 0) + 1
 
-            if processed % 100 == 0:
+            if processed % 50 == 0:
                 if found_batch:
                     n = apply_years_batch(update_conn, found_batch)
                     if n > 0:
