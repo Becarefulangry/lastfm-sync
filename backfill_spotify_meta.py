@@ -313,15 +313,15 @@ def main():
 
     state = load_state()
     notfound = load_notfound()
-    now = datetime.now(timezone.utc)
+    run_started_at = datetime.now(timezone.utc)
 
     if state.get('ban_until'):
         try:
             bu = datetime.fromisoformat(state['ban_until'].replace('Z', '+00:00'))
         except (ValueError, TypeError):
             bu = None
-        if bu and bu > now:
-            rem = (bu - now).total_seconds()
+        if bu and bu > run_started_at:
+            rem = (bu - run_started_at).total_seconds()
             print(f"🚫 BAN ACTIVE до {bu.isoformat()} "
                   f"(осталось {rem/3600:.1f}ч, consecutive={state.get('consecutive_429s', 0)})")
             print(f"   Пропускаем. total_processed={state.get('total_processed', 0)}")
@@ -348,7 +348,7 @@ def main():
     if not rows:
         print("📭 Больше нет групп без track_id — сбрасываю cursor в начало")
         state['last_id'] = 0
-        state['last_run_at'] = now.isoformat()
+        state['last_run_at'] = datetime.now(timezone.utc).isoformat()
         save_state(state)
         return
 
@@ -374,7 +374,7 @@ def main():
 
         key = f"{artist}|{track}"
 
-        if _notfound_active(notfound, key, now):
+        if _notfound_active(notfound, key, run_started_at):
             excluded += 1
             total_progress += 1
             state['last_id'] = max_id
@@ -391,9 +391,11 @@ def main():
             state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
             n = state['consecutive_429s']
             ban_sec = _compute_backoff_seconds(n, retry_after)
-            ban_until = now + timedelta(seconds=ban_sec)
+            # FIX: ban_until считается от момента 429, а не от старта запуска
+            ban_now = datetime.now(timezone.utc)
+            ban_until = ban_now + timedelta(seconds=ban_sec)
             state['ban_until'] = ban_until.isoformat()
-            state['last_run_at'] = now.isoformat()
+            state['last_run_at'] = ban_now.isoformat()
             save_state(state); save_notfound(notfound)
             print(f"🚫 429 (consecutive={n}, Retry-After={retry_after}s). "
                   f"BAN {ban_sec/3600:.1f}ч")
@@ -414,7 +416,7 @@ def main():
             except Exception as e:
                 print(f"⚠️ UPDATE failed ({artist} — {track}): {e}")
         elif status == 'ok' and not payload:
-            notfound[key] = now.isoformat()
+            notfound[key] = datetime.now(timezone.utc).isoformat()
 
         total_progress += 1
         state['last_id'] = max_id
@@ -430,7 +432,7 @@ def main():
         state['consecutive_429s'] = 0
         state['ban_until'] = None
 
-    state['last_run_at'] = now.isoformat()
+    state['last_run_at'] = datetime.now(timezone.utc).isoformat()
     save_state(state); save_notfound(notfound)
 
     print(f"\n📊 Итог: {total_progress} групп обработано")
