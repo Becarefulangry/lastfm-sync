@@ -15,7 +15,7 @@ IS_GHA = os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('USE_SUPAB
 
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('MB_BATCH_SIZE', os.environ.get('TEST_LIMIT', '15000')))
-RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '1.1'))  # MusicBrainz: строго >= 1 req/sec + запас
+RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '1.5'))  # MusicBrainz: строго <= 1 req/sec, с запасом под GHA
 MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '19800'))  # 5.5 ч (запас до 6 ч лимита GHA)
 MAX_RETRIES = 3
 CHUNK = 500                 # размер SQL-файла при WRITE_SQL=1 (защита от обрезки в SQL Editor)
@@ -112,7 +112,7 @@ def _parse_year(date_str):
 # ===== MUSICBRAINZ SEARCH =====
 
 def _http_get(params):
-    """GET к MusicBrainz с retry и строгим троттлингом. Возвращает (data, error)."""
+    """GET к MusicBrainz с retry и троттлингом. Возвращает (data, error)."""
     headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
     url = "https://musicbrainz.org/ws/2/recording/"
 
@@ -125,14 +125,14 @@ def _http_get(params):
             continue
 
         if r.status_code in (429, 503):
-            ra = r.headers.get('Retry-After', '10')
+            ra = r.headers.get('Retry-After', '30')
             try:
                 ra = int(ra)
             except (ValueError, TypeError):
-                ra = 10
+                ra = 30
             if attempt == MAX_RETRIES - 1:
-                return None, ('rate_limit', max(ra, 60))
-            time.sleep(min(max(ra, 5), 30))
+                return None, ('rate_limit', max(ra, 300))
+            time.sleep(min(max(ra, 10), 45))
             continue
 
         if r.status_code != 200:
@@ -243,7 +243,7 @@ def apply_years_batch(conn, pairs_chunk):
         cur.execute("TRUNCATE tmp_years")
         execute_values(
             cur,
-            f"INSERT INTO tmp_years (artist, album, year) VALUES %s",
+            "INSERT INTO tmp_years (artist, album, year) VALUES %s",
             pairs_chunk,
             page_size=500,
         )
@@ -332,31 +332,42 @@ COMMIT;
 # ===== DB READ & RECONCILE =====
 
 def fetch_batch(last_id, limit):
-    """Уникальные (artist, album) без года + most_common_track для каждого."""
+    """Уникальные (artist, album) без года + most_common_track без коррелированного подзапроса."""
+    t0 = time.time()
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     cur.execute(f"""
-        WITH common_track AS (
-            SELECT artist, album,
-                   (SELECT track FROM {SQL_SCHEMA} s2
-                    WHERE s2.artist = s.artist AND s2.album = s.album
-                      AND s2.track IS NOT NULL AND s2.track <> ''
-                    GROUP BY track ORDER BY COUNT(*) DESC LIMIT 1) AS track,
-                   MIN(id) AS min_id
-            FROM {SQL_SCHEMA} s
-            WHERE release_year IS NULL AND album IS NOT NULL AND album <> ''
+        WITH album_meta AS (
+            SELECT artist, album, MIN(id) AS min_id
+            FROM {SQL_SCHEMA}
+            WHERE release_year IS NULL
+              AND album IS NOT NULL AND album <> ''
               AND id > %s
             GROUP BY artist, album
+        ),
+        track_counts AS (
+            SELECT s.artist, s.album, s.track, COUNT(*) AS cnt,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY s.artist, s.album
+                       ORDER BY COUNT(*) DESC, s.track
+                   ) AS rn
+            FROM {SQL_SCHEMA} s
+            JOIN album_meta am
+              ON am.artist = s.artist AND am.album = s.album
+            WHERE s.track IS NOT NULL AND s.track <> ''
+            GROUP BY s.artist, s.album, s.track
         )
-        SELECT min_id, artist, album, track
-        FROM common_track
-        WHERE track IS NOT NULL
-        ORDER BY min_id
+        SELECT am.min_id, am.artist, am.album, tc.track
+        FROM album_meta am
+        JOIN track_counts tc
+          ON tc.artist = am.artist AND tc.album = am.album AND tc.rn = 1
+        ORDER BY am.min_id
         LIMIT %s
     """, (last_id, limit))
     rows = cur.fetchall()
     cur.close()
     conn.close()
+    print(f"⏱️ fetch_batch выполнен за {time.time() - t0:.2f}s (строк: {len(rows)})", flush=True)
     return rows
 
 
@@ -420,10 +431,10 @@ def run_reconcile(conn, cache, state):
 
 def main():
     run_started = time.time()
-    print("=" * 60)
-    print("PHASE 2: MUSICBRAINZ TRACK-BASED SEARCH (DIRECT SUPABASE UPDATE)")
-    print(f"BATCH_SIZE={BATCH_SIZE}, RATE_LIMIT={RATE_LIMIT}s, WRITE_SQL={int(WRITE_SQL)}")
-    print("=" * 60)
+    print("=" * 60, flush=True)
+    print("PHASE 2: MUSICBRAINZ TRACK-BASED SEARCH (DIRECT SUPABASE UPDATE)", flush=True)
+    print(f"BATCH_SIZE={BATCH_SIZE}, RATE_LIMIT={RATE_LIMIT}s, WRITE_SQL={int(WRITE_SQL)}", flush=True)
+    print("=" * 60, flush=True)
 
     state = load_state()
     now = datetime.now(timezone.utc)
@@ -431,7 +442,7 @@ def main():
     if state.get('ban_until'):
         bu = datetime.fromisoformat(state['ban_until'].replace('Z', '+00:00'))
         if bu > now:
-            print(f"🚫 BAN до {bu.isoformat()}")
+            print(f"🚫 BAN до {bu.isoformat()}", flush=True)
             return
 
     cache = load_cache()
@@ -442,15 +453,15 @@ def main():
 
         rows = fetch_batch(state.get('last_id', 0), BATCH_SIZE)
         if not rows:
-            print("📭 Больше нет пар — сбрасываю last_id=0")
+            print("📭 Больше нет пар — сбрасываю last_id=0", flush=True)
             state['last_id'] = 0
             save_state(state)
             if WRITE_SQL:
                 write_sql_chunks(cache)
             return
 
-        print(f"🎯 Обрабатываю до {len(rows)} пар (last_id={state.get('last_id', 0)})")
-        print(f"📂 Кэш: {len(cache)} записей, с годом: {sum(1 for v in cache.values() if v is not None)}")
+        print(f"🎯 Обрабатываю до {len(rows)} пар (last_id={state.get('last_id', 0)})", flush=True)
+        print(f"📂 Кэш: {len(cache)} записей, с годом: {sum(1 for v in cache.values() if v is not None)}", flush=True)
 
         processed = found = found_rows = update_fails = api_calls = 0
         banned = False
@@ -459,7 +470,7 @@ def main():
 
         for min_id, artist, album, track in rows:
             if time.time() - run_started >= MAX_RUNTIME_SEC:
-                print(f"⏱️ Достигнут лимит времени {MAX_RUNTIME_SEC}s — сохраняю прогресс")
+                print(f"⏱️ Достигнут лимит времени {MAX_RUNTIME_SEC}s — сохраняю прогресс", flush=True)
                 break
 
             key = f"{KEY_PREFIX}{artist}|{album}"
@@ -475,12 +486,12 @@ def main():
                 code, payload = err
                 if code == 'rate_limit':
                     consec = state.get('consecutive_429s', 0) + 1
-                    wait_sec = max(int(payload or 60), 60 * consec)
+                    wait_sec = max(int(payload or 300), 300 * consec)
                     ban_until = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
                     state['consecutive_429s'] = consec
                     state['ban_until'] = ban_until.isoformat()
                     banned = True
-                    print(f"🚫 429/503 (consecutive={consec}). Пауза до {ban_until.isoformat()}")
+                    print(f"🚫 429/503 (consecutive={consec}). Пауза {wait_sec}s до {ban_until.isoformat()}", flush=True)
                     break
                 if code == 'network':
                     continue
@@ -540,11 +551,11 @@ def main():
             write_sql_chunks(cache)
 
         total_with_year = sum(1 for v in cache.values() if v is not None)
-        print(f"\n📊 Итог: обработано {processed}, API={api_calls}, найдено {found} пар ({found_rows} строк обновлено)")
+        print(f"\n📊 Итог: обработано {processed}, API={api_calls}, найдено {found} пар ({found_rows} строк обновлено)", flush=True)
         if update_fails > 0:
-            print(f"   ⚠️ UPDATE failures: {update_fails} (будет доприменено на следующем запуске)")
-        print(f"   last_id: {state['last_id']}, total_processed: {state['total_processed']}")
-        print(f"   cache_size: {len(cache)} записей, с годом: {total_with_year}")
+            print(f"   ⚠️ UPDATE failures: {update_fails} (будет доприменено на следующем запуске)", flush=True)
+        print(f"   last_id: {state['last_id']}, total_processed: {state['total_processed']}", flush=True)
+        print(f"   cache_size: {len(cache)} записей, с годом: {total_with_year}", flush=True)
 
     finally:
         try:
