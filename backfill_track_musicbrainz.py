@@ -332,37 +332,35 @@ COMMIT;
 # ===== DB READ & RECONCILE =====
 
 def fetch_batch(last_id, limit):
-    """Уникальные (artist, album) без года + most_common_track без коррелированного подзапроса."""
+    """Уникальные (artist, album) без года + первый трек без оконной сортировки по всей таблице."""
     t0 = time.time()
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     cur.execute(f"""
-        WITH album_meta AS (
+        WITH target_albums AS (
             SELECT artist, album, MIN(id) AS min_id
             FROM {SQL_SCHEMA}
             WHERE release_year IS NULL
               AND album IS NOT NULL AND album <> ''
               AND id > %s
             GROUP BY artist, album
-        ),
-        track_counts AS (
-            SELECT s.artist, s.album, s.track, COUNT(*) AS cnt,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY s.artist, s.album
-                       ORDER BY COUNT(*) DESC, s.track
-                   ) AS rn
-            FROM {SQL_SCHEMA} s
-            JOIN album_meta am
-              ON am.artist = s.artist AND am.album = s.album
-            WHERE s.track IS NOT NULL AND s.track <> ''
-            GROUP BY s.artist, s.album, s.track
+            ORDER BY MIN(id)
+            LIMIT %s
         )
-        SELECT am.min_id, am.artist, am.album, tc.track
-        FROM album_meta am
-        JOIN track_counts tc
-          ON tc.artist = am.artist AND tc.album = am.album AND tc.rn = 1
-        ORDER BY am.min_id
-        LIMIT %s
+        SELECT ta.min_id,
+               ta.artist,
+               ta.album,
+               COALESCE((
+                   SELECT s.track
+                   FROM {SQL_SCHEMA} s
+                   WHERE s.artist = ta.artist
+                     AND s.album = ta.album
+                     AND s.track IS NOT NULL AND s.track <> ''
+                   ORDER BY s.id
+                   LIMIT 1
+               ), '') AS track
+        FROM target_albums ta
+        ORDER BY ta.min_id
     """, (last_id, limit))
     rows = cur.fetchall()
     cur.close()
