@@ -39,20 +39,20 @@ jobs:
         restore-keys: |
           spotify-meta-state-v5-
 
-    - name: Run Spotify backfill
+    - name: Run backfill_spotify_meta.py
       env:
         USE_SUPABASE: "true"
-        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_BACKFILL_CLIENT_ID }}
-        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_BACKFILL_CLIENT_SECRET }}
-        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_BACKFILL_REFRESH_TOKEN }}
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
         SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
         SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        SPOTIFY_BATCH_SIZE: "25"
+        SPOTIFY_BATCH_SIZE: "40"
         SPOTIFY_RATE_LIMIT: "30.0"
-        SPOTIFY_COOLDOWN_AFTER: "25"
+        SPOTIFY_COOLDOWN_AFTER: "20"
         SPOTIFY_COOLDOWN_SEC: "300"
         USE_BROWSER_HEADERS: "1"
       run: python backfill_spotify_meta.py
