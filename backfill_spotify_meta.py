@@ -14,6 +14,7 @@ load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '25'))
 RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '30.0'))
+STARTUP_DELAY_SEC = int(os.environ.get('SPOTIFY_STARTUP_DELAY', '120'))
 MAX_RETRIES = 3
 STATE_FILE = "backfill_state.json"
 NOTFOUND_FILE = "spotify_notfound_cache.json"
@@ -306,7 +307,8 @@ def main():
     print("BACKFILL SPOTIFY METADATA (2026 → 2010, not-found cache)")
     print(f"USE_BROWSER_HEADERS = {USE_BROWSER_HEADERS} "
           f"({'browser UA + jitter' if USE_BROWSER_HEADERS else 'baseline'})")
-    print(f"BATCH_SIZE = {BATCH_SIZE}, RATE_LIMIT = {RATE_LIMIT}s")
+    print(f"BATCH_SIZE = {BATCH_SIZE}, RATE_LIMIT = {RATE_LIMIT}s, "
+          f"STARTUP_DELAY = {STARTUP_DELAY_SEC}s")
     if COOLDOWN_AFTER:
         print(f"COOLDOWN = {COOLDOWN_SEC}s после каждых {COOLDOWN_AFTER} групп")
     print("=" * 60)
@@ -339,11 +341,6 @@ def main():
 
     print(f"📂 Not-found cache: {len(notfound)} записей (TTL {NOTFOUND_TTL_DAYS} дней)")
 
-    try:
-        token = get_token()
-    except Exception as e:
-        print(f"❌ Ошибка получения токена: {e}"); return
-
     rows = fetch_batch(cursor, BATCH_SIZE)
     if not rows:
         print("📭 Больше нет групп без track_id — сбрасываю cursor в начало")
@@ -351,6 +348,15 @@ def main():
         state['last_run_at'] = datetime.now(timezone.utc).isoformat()
         save_state(state)
         return
+
+    if STARTUP_DELAY_SEC > 0:
+        print(f"⏳ Startup delay {STARTUP_DELAY_SEC}s перед первым запросом...", flush=True)
+        time.sleep(STARTUP_DELAY_SEC)
+
+    try:
+        token = get_token()
+    except Exception as e:
+        print(f"❌ Ошибка получения токена: {e}"); return
 
     print(f"🎯 Обрабатываю {len(rows)} групп (cursor={cursor})")
 
@@ -362,10 +368,6 @@ def main():
     total_progress = 0
 
     for max_id, artist, track in rows:
-        # Mid-run cooldown: раз в COOLDOWN_AFTER групп — пауза.
-        # Проверка в НАЧАЛЕ итерации: если уже прошли порог, спим перед следующей группой.
-        # Сохраняем state ДО сна — если процесс умрёт во время паузы,
-        # не будем переобрабатывать последние COOLDOWN_AFTER групп.
         if COOLDOWN_AFTER and total_progress > 0 and total_progress % COOLDOWN_AFTER == 0:
             save_state(state); save_notfound(notfound)
             print(f"☕ Mid-run cooldown {COOLDOWN_SEC}s после {total_progress} групп",
@@ -391,7 +393,6 @@ def main():
             state['consecutive_429s'] = state.get('consecutive_429s', 0) + 1
             n = state['consecutive_429s']
             ban_sec = _compute_backoff_seconds(n, retry_after)
-            # FIX: ban_until считается от момента 429, а не от старта запуска
             ban_now = datetime.now(timezone.utc)
             ban_until = ban_now + timedelta(seconds=ban_sec)
             state['ban_until'] = ban_until.isoformat()
@@ -439,7 +440,7 @@ def main():
     print(f"   API запросов: {api_processed}")
     print(f"   Excluded (notfound cache): {excluded}")
     print(f"   Найдено: {found_groups} групп ({found_rows} строк)")
-    print(f"   total_processed: {state['total_processed']}")
+    print(f"   total_processed (накопительно): {state['total_processed']}")
     print(f"   notfound cache: {len(notfound)} записей")
     print(f"   Новый cursor: {state['last_id']}")
     if state.get('ban_until'):
