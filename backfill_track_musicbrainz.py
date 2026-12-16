@@ -16,7 +16,7 @@ IS_GHA = os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('USE_SUPAB
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('MB_BATCH_SIZE', os.environ.get('TEST_LIMIT', '15000')))
 MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '100'))       # макс. новых пар с запросами к API за 1 запуск
-RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '1.5'))  # MusicBrainz: строго <= 1 req/sec, с запасом под GHA
+RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '2.2'))  # более щадящий темп под поисковый эндпоинт MB
 MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '3000'))  # 50 мин запас до следующего часового слота
 MAX_RETRIES = 3
 CHUNK = 500                 # размер SQL-файла при WRITE_SQL=1 (защита от обрезки в SQL Editor)
@@ -29,7 +29,7 @@ WRITE_SQL = os.environ.get('WRITE_SQL', '0') == '1'
 
 USER_AGENT = os.environ.get(
     'MUSICBRAINZ_USER_AGENT',
-    'LastfmYearBackfill/1.0 (anotherchina@gmail.com)'
+    'LastfmYearBackfill/1.0 (anotherchina@gmail.com; https://github.com/Becarefulangry/lastfm-sync)'
 )
 
 if IS_GHA:
@@ -159,7 +159,7 @@ def find_year_by_track(artist, track):
     clean_artist = artist.replace('"', ' ').strip()
     clean_track = track.replace('"', ' ').strip()
     query = f'artist:"{clean_artist}" AND recording:"{clean_track}"'
-    params = {'query': query, 'fmt': 'json', 'limit': 25}
+    params = {'query': query, 'fmt': 'json', 'limit': 10}
 
     data, err = _http_get(params)
     if err:
