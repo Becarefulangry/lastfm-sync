@@ -25,10 +25,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5.4.0
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
@@ -38,7 +38,7 @@ jobs:
           pip install requests psycopg2-binary python-dotenv unidecode
 
       - name: Restore Phase 2 state & cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             phase2_mb_state.json
@@ -46,7 +46,6 @@ jobs:
           key: mb-track-state-v1-${{ github.run_id }}
           restore-keys: |
             mb-track-state-v1-
-          save-always: true
 
       - name: Run track-based backfill script
         env:
@@ -58,10 +57,19 @@ jobs:
           SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
           MUSICBRAINZ_USER_AGENT: "LastfmYearBackfill/1.0 (anotherchina@gmail.com; https://github.com/Becarefulangry/lastfm-sync)"
           MB_BATCH_SIZE: "15000"
-          MB_MAX_PAIRS: "100"
-          MB_RATE_LIMIT: "2.2"
+          MB_MAX_PAIRS: "50"
+          MB_RATE_LIMIT: "3.2"
           MB_MAX_RUNTIME_SEC: "2700"
         run: python backfill_track_musicbrainz.py
+
+      - name: Save Phase 2 state & cache
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            phase2_mb_state.json
+            phase2_mb_cache.json
+          key: mb-track-state-v1-${{ github.run_id }}
+        if: always()
 
       - name: Upload SQL chunks artifact (only when WRITE_SQL=1)
         if: always() && env.WRITE_SQL == '1'

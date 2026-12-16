@@ -15,8 +15,8 @@ IS_GHA = os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('USE_SUPAB
 
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('MB_BATCH_SIZE', os.environ.get('TEST_LIMIT', '15000')))
-MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '100'))       # макс. новых пар с запросами к API за 1 запуск
-RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '2.2'))  # более щадящий темп под поисковый эндпоинт MB
+MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '50'))         # макс. новых пар с запросами к API за 1 запуск
+RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '3.2'))  # более щадящий темп под поисковый эндпоинт MB
 MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '3000'))  # 50 мин запас до следующего часового слота
 MAX_RETRIES = 3
 CHUNK = 500                 # размер SQL-файла при WRITE_SQL=1 (защита от обрезки в SQL Editor)
@@ -113,7 +113,7 @@ def _parse_year(date_str):
 # ===== MUSICBRAINZ SEARCH =====
 
 def _http_get(params):
-    """GET к MusicBrainz с retry и троттлингом. Возвращает (data, error)."""
+    """GET к MusicBrainz с аккуратным retry и троттлингом. Возвращает (data, error)."""
     headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
     url = "https://musicbrainz.org/ws/2/recording/"
 
@@ -125,16 +125,24 @@ def _http_get(params):
             time.sleep(2 ** attempt)
             continue
 
-        if r.status_code in (429, 503):
+        if r.status_code == 429:
+            ra = r.headers.get('Retry-After', '300')
+            try:
+                ra = int(ra)
+            except (ValueError, TypeError):
+                ra = 300
+            return None, ('rate_limit', max(ra, 300))
+
+        if r.status_code == 503:
             ra = r.headers.get('Retry-After', '30')
             try:
                 ra = int(ra)
             except (ValueError, TypeError):
                 ra = 30
-            if attempt == MAX_RETRIES - 1:
-                return None, ('rate_limit', max(ra, 300))
-            time.sleep(min(max(ra, 10), 45))
-            continue
+            if attempt == 0:
+                time.sleep(min(max(ra, 10), 30))
+                continue
+            return None, ('rate_limit', max(ra, 300))
 
         if r.status_code != 200:
             time.sleep(2 ** attempt)
