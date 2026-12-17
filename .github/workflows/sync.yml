@@ -8,31 +8,30 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4.2.2
+      - name: Checkout repository
+        uses: actions/checkout@v5
 
-    - name: Set up Python
-      uses: actions/setup-python@v5.4.0
-      with:
-        python-version: '3.11'
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-    - name: Run sync script
-      env:
-        CRONITOR_PING_SYNC: ${{ secrets.CRONITOR_PING_SYNC }}
-        MAX_DATA_AGE_HOURS: "24"
-        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
-        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
-        SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
-        SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
-        SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
-        SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
-        SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        SYNC_BUFFER_MINUTES: "360"
-      run: python sync_lastfm.py
-
+      - name: Run sync script
+        env:
+          CRONITOR_PING_SYNC: ${{ secrets.CRONITOR_PING_SYNC }}
+          MAX_DATA_AGE_HOURS: "24"
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
+          SUPABASE_PORT: ${{ secrets.SUPABASE_PORT }}
+          SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
+          SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
+          SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
+          SYNC_BUFFER_MINUTES: "360"
+        run: python sync_lastfm.py
