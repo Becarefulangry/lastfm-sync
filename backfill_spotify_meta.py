@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '25'))
+BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '40'))
 RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '30.0'))
 STARTUP_DELAY_SEC = int(os.environ.get('SPOTIFY_STARTUP_DELAY', '120'))
 MAX_RETRIES = 3
@@ -283,7 +283,7 @@ def update_batch(artist, track, meta):
                 isrc = COALESCE(isrc, %s),
                 album_type = COALESCE(album_type, %s),
                 release_year = COALESCE(release_year, %s)
-            WHERE artist = %s AND track = %s
+            WHERE artist = %s AND track = %s AND track_id IS NULL AND track_id IS NULL
         """, (meta['track_id'], meta['album_id'], meta['primary_artist_id'],
               meta['isrc'], meta['album_type'], meta.get('release_year'),
               artist, track))
@@ -304,7 +304,7 @@ def _compute_backoff_seconds(consecutive, retry_after):
 
 def main():
     print("=" * 60)
-    print("BACKFILL SPOTIFY METADATA (2026 → 2010, not-found cache)")
+    print("BACKFILL SPOTIFY METADATA (not-found cache)")
     print(f"USE_BROWSER_HEADERS = {USE_BROWSER_HEADERS} "
           f"({'browser UA + jitter' if USE_BROWSER_HEADERS else 'baseline'})")
     print(f"BATCH_SIZE = {BATCH_SIZE}, RATE_LIMIT = {RATE_LIMIT}s, "
