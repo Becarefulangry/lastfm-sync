@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import random
 import requests
 import psycopg2
 from psycopg2.extras import execute_values
@@ -15,10 +16,13 @@ IS_GHA = os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('USE_SUPAB
 
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('MB_BATCH_SIZE', os.environ.get('TEST_LIMIT', '15000')))
-MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '50'))         # макс. новых пар с запросами к API за 1 запуск
-RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '3.2'))  # более щадящий темп под поисковый эндпоинт MB
+MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '30'))          # макс. новых пар с запросами к API за 1 запуск
+RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '3.2'))   # базовый интервал между запросами к MB
+BLOCK_SIZE = int(os.environ.get('MB_BLOCK_SIZE', '15'))        # размер блока перед паузой с джиттером
+MID_PAUSE_SEC = int(os.environ.get('MB_MID_PAUSE_SEC', '180')) # базовая пауза между блоками (сек)
 MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '3000'))  # 50 мин запас до следующего часового слота
 MAX_RETRIES = 3
+MAX_CONSECUTIVE_503 = int(os.environ.get('MB_MAX_CONSEC_503', '5'))  # остановка прогона, если MB совсем лежит
 CHUNK = 500                 # размер SQL-файла при WRITE_SQL=1 (защита от обрезки в SQL Editor)
 KEY_PREFIX = "album|"
 DB_BATCH_SIZE = 500         # размер batch UPDATE в reconcile
@@ -113,43 +117,52 @@ def _parse_year(date_str):
 # ===== MUSICBRAINZ SEARCH =====
 
 def _http_get(params):
-    """GET к MusicBrainz с аккуратным retry и троттлингом. Возвращает (data, error)."""
+    """GET к MusicBrainz с аккуратным retry, джиттером и разделением 429 vs 503."""
     headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
     url = "https://musicbrainz.org/ws/2/recording/"
+    last_ra = 5
 
     for attempt in range(MAX_RETRIES):
         start = time.time()
         try:
             r = requests.get(url, headers=headers, params=params, timeout=20)
         except Exception:
-            time.sleep(2 ** attempt)
+            time.sleep((2 ** attempt) + random.uniform(0.1, 0.8))
             continue
 
         if r.status_code == 429:
-            ra = r.headers.get('Retry-After', '300')
+            ra_raw = r.headers.get('Retry-After', '300')
             try:
-                ra = int(ra)
+                ra = int(ra_raw)
             except (ValueError, TypeError):
                 ra = 300
             return None, ('rate_limit', max(ra, 300))
 
         if r.status_code == 503:
-            ra = r.headers.get('Retry-After', '30')
+            ra_raw = r.headers.get('Retry-After', '5')
             try:
-                ra = int(ra)
+                ra = int(ra_raw)
             except (ValueError, TypeError):
-                ra = 30
-            if attempt == 0:
-                time.sleep(min(max(ra, 10), 30))
+                ra = 5
+            last_ra = ra
+            if attempt < MAX_RETRIES - 1:
+                sleep_sec = min(max(ra, 5) * (attempt + 1), 30) + random.uniform(0.5, 2.0)
+                print(
+                    f"   ⏳ 503 (server busy, Retry-After={ra}s), "
+                    f"retry {attempt + 1}/{MAX_RETRIES - 1} через {sleep_sec:.1f}s",
+                    flush=True,
+                )
+                time.sleep(sleep_sec)
                 continue
-            return None, ('rate_limit', max(ra, 300))
+            return None, ('busy', last_ra)
 
         if r.status_code != 200:
-            time.sleep(2 ** attempt)
+            time.sleep((2 ** attempt) + random.uniform(0.1, 0.8))
             continue
 
         elapsed = time.time() - start
-        rem = RATE_LIMIT - elapsed
+        target_delay = RATE_LIMIT + random.uniform(0.2, 1.1)
+        rem = target_delay - elapsed
         if rem > 0:
             time.sleep(rem)
 
@@ -441,8 +454,8 @@ def main():
     print("=" * 60, flush=True)
     print("PHASE 2: MUSICBRAINZ TRACK-BASED SEARCH (DIRECT SUPABASE UPDATE)", flush=True)
     print(
-        f"BATCH_SIZE={BATCH_SIZE}, MAX_PAIRS={MAX_PAIRS}, "
-        f"RATE_LIMIT={RATE_LIMIT}s, WRITE_SQL={int(WRITE_SQL)}",
+        f"BATCH_SIZE={BATCH_SIZE}, MAX_PAIRS={MAX_PAIRS}, BLOCK_SIZE={BLOCK_SIZE}, "
+        f"MID_PAUSE_SEC={MID_PAUSE_SEC}, RATE_LIMIT={RATE_LIMIT}s, WRITE_SQL={int(WRITE_SQL)}",
         flush=True,
     )
     print("=" * 60, flush=True)
@@ -480,6 +493,8 @@ def main():
         print(f"📂 Кэш: {len(cache)} записей, с годом: {sum(1 for v in cache.values() if v is not None)}", flush=True)
 
         processed = found = found_rows = update_fails = api_calls = 0
+        busy_skips = 0
+        consecutive_503 = 0
         banned = False
         max_id = state.get('last_id', 0)
         found_batch = []
@@ -506,15 +521,38 @@ def main():
                 code, payload = err
                 if code == 'rate_limit':
                     consec = state.get('consecutive_429s', 0) + 1
-                    wait_sec = max(int(payload or 300), 300 * consec)
+                    jitter_ban = random.randint(10, 45)
+                    wait_sec = max(int(payload or 300), 300 * consec) + jitter_ban
                     ban_until = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
                     state['consecutive_429s'] = consec
                     state['ban_until'] = ban_until.isoformat()
                     banned = True
-                    print(f"🚫 429/503 (consecutive={consec}). Пауза {wait_sec}s до {ban_until.isoformat()}", flush=True)
+                    print(
+                        f"🚫 429 Too Many Requests (consecutive={consec}, Retry-After={payload}s). "
+                        f"Пауза {wait_sec}s до {ban_until.isoformat()}",
+                        flush=True,
+                    )
                     break
+                if code == 'busy':
+                    busy_skips += 1
+                    consecutive_503 += 1
+                    print(
+                        f"   ⚠️ 503 busy skip ({consecutive_503}/{MAX_CONSECUTIVE_503}): "
+                        f"{artist} — {track} (Retry-After={payload}s)",
+                        flush=True,
+                    )
+                    if consecutive_503 >= MAX_CONSECUTIVE_503:
+                        print(
+                            f"🛑 {MAX_CONSECUTIVE_503} подряд 503 от MusicBrainz — "
+                            f"завершаю прогон без эскалации бана",
+                            flush=True,
+                        )
+                        break
+                    continue
                 if code == 'network':
                     continue
+
+            consecutive_503 = 0
 
             if year is not None:
                 found += 1
@@ -532,6 +570,28 @@ def main():
             max_id = max(max_id, min_id)
             state['last_id'] = max_id
             state['total_processed'] = state.get('total_processed', 0) + 1
+
+            if BLOCK_SIZE > 0 and processed < target_count and processed % BLOCK_SIZE == 0:
+                if found_batch:
+                    n = apply_years_batch(update_conn, found_batch)
+                    if n > 0:
+                        found_rows += n
+                    elif n == -1:
+                        update_fails += 1
+                    found_batch = []
+                save_cache(cache)
+                save_state(state)
+
+                jitter = random.randint(15, 60)
+                pause_for = MID_PAUSE_SEC + jitter
+                remaining_time = MAX_RUNTIME_SEC - (time.time() - run_started)
+                if remaining_time > pause_for + 30:
+                    print(
+                        f"   ☕ Блок из {BLOCK_SIZE} запросов завершён ({processed}/{target_count}). "
+                        f"Пауза {pause_for}s с джиттером перед следующим блоком...",
+                        flush=True,
+                    )
+                    time.sleep(pause_for)
 
             if processed % 50 == 0:
                 if found_batch:
@@ -571,7 +631,11 @@ def main():
             write_sql_chunks(cache)
 
         total_with_year = sum(1 for v in cache.values() if v is not None)
-        print(f"\n📊 Итог: обработано {processed}, API={api_calls}, найдено {found} пар ({found_rows} строк обновлено)", flush=True)
+        print(
+            f"\n📊 Итог: обработано {processed}, API={api_calls}, "
+            f"503-skip={busy_skips}, найдено {found} пар ({found_rows} строк обновлено)",
+            flush=True,
+        )
         if update_fails > 0:
             print(f"   ⚠️ UPDATE failures: {update_fails} (будет доприменено на следующем запуске)", flush=True)
         print(f"   last_id: {state['last_id']}, total_processed: {state['total_processed']}", flush=True)
