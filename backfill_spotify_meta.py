@@ -283,7 +283,7 @@ def update_batch(artist, track, meta):
                 isrc = COALESCE(isrc, %s),
                 album_type = COALESCE(album_type, %s),
                 release_year = COALESCE(release_year, %s)
-            WHERE artist = %s AND track = %s AND track_id IS NULL AND track_id IS NULL
+            WHERE artist = %s AND track = %s AND track_id IS NULL
         """, (meta['track_id'], meta['album_id'], meta['primary_artist_id'],
               meta['isrc'], meta['album_type'], meta.get('release_year'),
               artist, track))
