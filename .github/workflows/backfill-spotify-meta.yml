@@ -29,7 +29,7 @@ jobs:
         python -m pip install --upgrade pip
         pip install requests psycopg2-binary python-dotenv unidecode
 
-    - name: Restore Spotify backfill state (v5)
+    - name: Restore & save Spotify backfill state (v5)
       uses: actions/cache@v5
       with:
         path: |
@@ -50,19 +50,10 @@ jobs:
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        SPOTIFY_BATCH_SIZE: "40"
+        SPOTIFY_BATCH_SIZE: "45"
         SPOTIFY_RATE_LIMIT: "30.0"
-        SPOTIFY_COOLDOWN_AFTER: "20"
+        SPOTIFY_COOLDOWN_AFTER: "15"
         SPOTIFY_COOLDOWN_SEC: "300"
         SPOTIFY_STARTUP_DELAY: "120"
         USE_BROWSER_HEADERS: "1"
       run: python backfill_spotify_meta.py
-
-    - name: Save Spotify backfill state (v5)
-      uses: actions/cache/save@v5
-      with:
-        path: |
-          backfill_state.json
-          spotify_notfound_cache.json
-        key: spotify-meta-state-v5-${{ github.run_id }}
-      if: always()
