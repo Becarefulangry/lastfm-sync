@@ -16,11 +16,11 @@ IS_GHA = os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('USE_SUPAB
 
 # ===== НАСТРОЙКИ =====
 BATCH_SIZE = int(os.environ.get('MB_BATCH_SIZE', os.environ.get('TEST_LIMIT', '15000')))
-MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '30'))          # макс. новых пар с запросами к API за 1 запуск
+MAX_PAIRS = int(os.environ.get('MB_MAX_PAIRS', '60'))          # макс. новых пар с запросами к API за 1 запуск
 RATE_LIMIT = float(os.environ.get('MB_RATE_LIMIT', '3.2'))   # базовый интервал между запросами к MB
 BLOCK_SIZE = int(os.environ.get('MB_BLOCK_SIZE', '15'))        # размер блока перед паузой с джиттером
 MID_PAUSE_SEC = int(os.environ.get('MB_MID_PAUSE_SEC', '180')) # базовая пауза между блоками (сек)
-MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '3000'))  # 50 мин запас до следующего часового слота
+MAX_RUNTIME_SEC = int(os.environ.get('MB_MAX_RUNTIME_SEC', '2700'))  # 50 мин запас до следующего часового слота
 MAX_RETRIES = 3
 MAX_CONSECUTIVE_503 = int(os.environ.get('MB_MAX_CONSEC_503', '5'))  # остановка прогона, если MB совсем лежит
 CHUNK = 500                 # размер SQL-файла при WRITE_SQL=1 (защита от обрезки в SQL Editor)
@@ -593,7 +593,7 @@ def main():
                     )
                     time.sleep(pause_for)
 
-            if processed % 50 == 0:
+            if processed % MAX_PAIRS == 0:                
                 if found_batch:
                     n = apply_years_batch(update_conn, found_batch)
                     if n > 0:
