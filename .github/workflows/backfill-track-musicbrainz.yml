@@ -8,6 +8,12 @@ on:
         required: false
         default: 'true'
         type: string
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/backfill-track-musicbrainz.yml'
+      - 'backfill_track_musicbrainz.py'
 
 concurrency:
   group: backfill-track-musicbrainz-phase2
