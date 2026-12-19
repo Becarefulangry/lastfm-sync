@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path="/Users/artemrostokin/lastfm-sync/.env")
 
 # ===== НАСТРОЙКИ =====
-BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '40'))
+BATCH_SIZE = int(os.environ.get('SPOTIFY_BATCH_SIZE', '45'))
 RATE_LIMIT = float(os.environ.get('SPOTIFY_RATE_LIMIT', '30.0'))
 STARTUP_DELAY_SEC = int(os.environ.get('SPOTIFY_STARTUP_DELAY', '120'))
 MAX_RETRIES = 3
@@ -26,10 +26,9 @@ NOTFOUND_TTL_DAYS = int(os.environ.get('NOTFOUND_TTL_DAYS', '30'))
 # 1 = browser UA + Accept + Referer + jitter в sleep
 USE_BROWSER_HEADERS = os.environ.get('USE_BROWSER_HEADERS', '0') == '1'
 
-# Mid-run cooldown (для BATCH>=50 чтобы не долбить 27+ мин непрерывно)
-# 0 = off. COOLDOWN_AFTER=25 + BATCH=50 → 1 пауза посередине (между 25 и 26 группами).
-# COOLDOWN_AFTER=25 + BATCH=100 → 3 паузы (25, 50, 75).
-COOLDOWN_AFTER = int(os.environ.get('SPOTIFY_COOLDOWN_AFTER', '0'))
+# Mid-run cooldown (для разбиения батча на блоки, например 45 -> 3x15)
+# 0 = off.
+COOLDOWN_AFTER = int(os.environ.get('SPOTIFY_COOLDOWN_AFTER', '15'))
 COOLDOWN_SEC = int(os.environ.get('SPOTIFY_COOLDOWN_SEC', '300'))
 
 USER_AGENTS = [
@@ -52,26 +51,33 @@ DB_CONFIG = {
 
 
 def _norm(s):
-    if not s: return ""
+    if not s:
+        return ""
     return re.sub(r'[^a-z0-9]', '', unidecode(str(s)).lower().strip())
 
 
 def _match(a, b):
     na, nb = _norm(a), _norm(b)
-    if not na or not nb: return False
-    if na == nb: return True
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
     if na in nb or nb in na:
         longer, shorter = max(len(na), len(nb)), min(len(na), len(nb))
-        if longer and shorter / longer >= 0.7: return True
+        if longer and shorter / longer >= 0.7:
+            return True
     return False
 
 
 def _extract_release_year(album):
-    if not album: return None
+    if not album:
+        return None
     raw = (album.get('release_date') or '').strip()
     if len(raw) >= 4 and raw[:4].isdigit():
-        try: return int(raw[:4])
-        except ValueError: return None
+        try:
+            return int(raw[:4])
+        except ValueError:
+            return None
     return None
 
 
@@ -126,25 +132,32 @@ def _try_query(headers, q, artist, track_name):
                 timeout=20,
             )
         except Exception:
-            time.sleep(2 ** attempt); continue
+            time.sleep(2 ** attempt)
+            continue
 
         if r.status_code == 429:
             ra = r.headers.get('Retry-After')
-            try: ra = int(ra) if ra else 3600
-            except (ValueError, TypeError): ra = 3600
+            try:
+                ra = int(ra) if ra else 3600
+            except (ValueError, TypeError):
+                ra = 3600
             return None, ('ban', ra)
-        if r.status_code == 401: return None, ('auth', None)
+        if r.status_code == 401:
+            return None, ('auth', None)
         if r.status_code in (502, 503, 504):
-            time.sleep(2 ** attempt); continue
+            time.sleep(2 ** attempt)
+            continue
         if r.status_code != 200:
-            time.sleep(2 ** attempt); continue
+            time.sleep(2 ** attempt)
+            continue
 
         items = r.json().get('tracks', {}).get('items', [])
         candidates = []
         for item in items:
             item_artists = item.get('artists') or []
             item_artist = item_artists[0].get('name', '') if item_artists else ''
-            if _match(artist, item_artist): candidates.append(item)
+            if _match(artist, item_artist):
+                candidates.append(item)
 
         for item in candidates:
             if _match(track_name, item.get('name', '')):
@@ -177,7 +190,8 @@ def search_track(token, artist, track_name):
     for q in queries:
         meta, err = _try_query(headers, q, artist, track_name)
         if err is None:
-            if meta is not None: return ('ok', meta)
+            if meta is not None:
+                return ('ok', meta)
             continue
         code, payload = err
         return (code, payload)
@@ -188,14 +202,21 @@ def search_track(token, artist, track_name):
 
 def load_state():
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, encoding='utf-8') as f: return json.load(f)
-    return {'last_id': 0, 'consecutive_429s': 0, 'total_processed': 0,
-            'last_run_at': None, 'ban_until': None}
+        with open(STATE_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    return {
+        'last_id': 0,
+        'consecutive_429s': 0,
+        'total_processed': 0,
+        'last_run_at': None,
+        'ban_until': None,
+    }
 
 
 def save_state(state):
     tmp = STATE_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f: json.dump(state, f, indent=2)
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(state, f, indent=2)
     os.replace(tmp, STATE_FILE)
 
 
@@ -219,7 +240,8 @@ def save_notfound(cache):
 
 
 def _notfound_expired(ts_str, now):
-    if not ts_str: return True
+    if not ts_str:
+        return True
     try:
         ts = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
         return (now - ts).days >= NOTFOUND_TTL_DAYS
@@ -228,7 +250,8 @@ def _notfound_expired(ts_str, now):
 
 
 def _notfound_active(notfound, key, now):
-    if key not in notfound: return False
+    if key not in notfound:
+        return False
     return not _notfound_expired(notfound[key], now)
 
 
@@ -240,8 +263,10 @@ def get_token():
         h["User-Agent"] = random.choice(USER_AGENTS)
     r = requests.post(
         "https://accounts.spotify.com/api/token",
-        data={"grant_type": "refresh_token",
-              "refresh_token": os.environ["SPOTIFY_REFRESH_TOKEN"]},
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": os.environ["SPOTIFY_REFRESH_TOKEN"],
+        },
         auth=(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"]),
         headers=h,
         timeout=30,
@@ -267,7 +292,8 @@ def fetch_batch(cursor, limit):
         LIMIT %s
     """, (cursor, limit))
     rows = cur.fetchall()
-    cur.close(); conn.close()
+    cur.close()
+    conn.close()
     return rows
 
 
@@ -284,19 +310,25 @@ def update_batch(artist, track, meta):
                 album_type = COALESCE(album_type, %s),
                 release_year = COALESCE(release_year, %s)
             WHERE artist = %s AND track = %s AND track_id IS NULL
-        """, (meta['track_id'], meta['album_id'], meta['primary_artist_id'],
-              meta['isrc'], meta['album_type'], meta.get('release_year'),
-              artist, track))
+        """, (
+            meta['track_id'], meta['album_id'], meta['primary_artist_id'],
+            meta['isrc'], meta['album_type'], meta.get('release_year'),
+            artist, track,
+        ))
         conn.commit()
         return cur.rowcount
     finally:
-        cur.close(); conn.close()
+        cur.close()
+        conn.close()
 
 
 def _compute_backoff_seconds(consecutive, retry_after):
-    if consecutive >= 3: base = 24 * 3600
-    elif consecutive == 2: base = 2 * 3600
-    else: base = 30 * 60
+    if consecutive >= 3:
+        base = 24 * 3600
+    elif consecutive == 2:
+        base = 2 * 3600
+    else:
+        base = 30 * 60
     return min(max(retry_after, base), 24 * 3600)
 
 
@@ -328,9 +360,8 @@ def main():
                   f"(осталось {rem/3600:.1f}ч, consecutive={state.get('consecutive_429s', 0)})")
             print(f"   Пропускаем. total_processed={state.get('total_processed', 0)}")
             return
-        else:
-            state['ban_until'] = None
-            save_state(state)
+        state['ban_until'] = None
+        save_state(state)
 
     cursor = state.get('last_id', 0)
     if cursor == 0:
@@ -356,7 +387,8 @@ def main():
     try:
         token = get_token()
     except Exception as e:
-        print(f"❌ Ошибка получения токена: {e}"); return
+        print(f"❌ Ошибка получения токена: {e}")
+        return
 
     print(f"🎯 Обрабатываю {len(rows)} групп (cursor={cursor})")
 
@@ -369,9 +401,9 @@ def main():
 
     for max_id, artist, track in rows:
         if COOLDOWN_AFTER and total_progress > 0 and total_progress % COOLDOWN_AFTER == 0:
-            save_state(state); save_notfound(notfound)
-            print(f"☕ Mid-run cooldown {COOLDOWN_SEC}s после {total_progress} групп",
-                  flush=True)
+            save_state(state)
+            save_notfound(notfound)
+            print(f"☕ Mid-run cooldown {COOLDOWN_SEC}s после {total_progress} групп", flush=True)
             time.sleep(COOLDOWN_SEC)
 
         key = f"{artist}|{track}"
@@ -397,7 +429,8 @@ def main():
             ban_until = ban_now + timedelta(seconds=ban_sec)
             state['ban_until'] = ban_until.isoformat()
             state['last_run_at'] = ban_now.isoformat()
-            save_state(state); save_notfound(notfound)
+            save_state(state)
+            save_notfound(notfound)
             print(f"🚫 429 (consecutive={n}, Retry-After={retry_after}s). "
                   f"BAN {ban_sec/3600:.1f}ч")
             print(f"   API до бана: {api_processed}, excluded: {excluded}")
@@ -405,7 +438,8 @@ def main():
             break
 
         if status == 'auth':
-            print(f"❌ 401 — refresh_token протух"); break
+            print("❌ 401 — refresh_token протух")
+            break
 
         api_processed += 1
 
@@ -424,7 +458,8 @@ def main():
         state['total_processed'] = state.get('total_processed', 0) + 1
 
         if total_progress % 10 == 0:
-            save_state(state); save_notfound(notfound)
+            save_state(state)
+            save_notfound(notfound)
             print(f"   ... {total_progress}/{len(rows)} pairs, "
                   f"{api_processed} API, {excluded} excluded, "
                   f"{found_groups} found ({found_rows} строк)", flush=True)
@@ -434,7 +469,8 @@ def main():
         state['ban_until'] = None
 
     state['last_run_at'] = datetime.now(timezone.utc).isoformat()
-    save_state(state); save_notfound(notfound)
+    save_state(state)
+    save_notfound(notfound)
 
     print(f"\n📊 Итог: {total_progress} групп обработано")
     print(f"   API запросов: {api_processed}")
