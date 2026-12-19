@@ -548,6 +548,8 @@ def main():
                             flush=True,
                         )
                         break
+                    busy_sleep = min(max(int(payload or 5), 5), 30) + random.uniform(1.0, 3.0)
+                    time.sleep(busy_sleep)
                     continue
                 if code == 'network':
                     continue
@@ -593,7 +595,7 @@ def main():
                     )
                     time.sleep(pause_for)
 
-            if processed % MAX_PAIRS == 0:                
+            if MAX_PAIRS > 0 and processed % MAX_PAIRS == 0:
                 if found_batch:
                     n = apply_years_batch(update_conn, found_batch)
                     if n > 0:
