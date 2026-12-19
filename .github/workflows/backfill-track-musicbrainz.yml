@@ -37,7 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests psycopg2-binary python-dotenv unidecode
 
-      - name: Restore Phase 2 state & cache
+      - name: Restore & save Phase 2 state & cache
         uses: actions/cache@v5
         with:
           path: |
@@ -63,15 +63,6 @@ jobs:
           MB_RATE_LIMIT: "3.2"
           MB_MAX_RUNTIME_SEC: "2700"
         run: python backfill_track_musicbrainz.py
-
-      - name: Save Phase 2 state & cache
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            phase2_mb_state.json
-            phase2_mb_cache.json
-          key: mb-track-state-v1-${{ github.run_id }}
-        if: always()
 
       - name: Upload SQL chunks artifact (only when WRITE_SQL=1)
         if: always() && env.WRITE_SQL == '1'
