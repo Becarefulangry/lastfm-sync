@@ -31,6 +31,7 @@ jobs:
 
     - name: Restore & save Spotify backfill state (v5)
       uses: actions/cache@v5
+      id: cache_state
       with:
         path: |
           backfill_state.json
@@ -40,6 +41,7 @@ jobs:
           spotify-meta-state-v5-
 
     - name: Run backfill_spotify_meta.py
+      id: backfill_run
       env:
         USE_SUPABASE: "true"
         SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
@@ -56,4 +58,70 @@ jobs:
         SPOTIFY_COOLDOWN_SEC: "300"
         SPOTIFY_STARTUP_DELAY: "120"
         USE_BROWSER_HEADERS: "1"
-      run: python backfill_spotify_meta.py
+      run: |
+        set -o pipefail
+        python backfill_spotify_meta.py | tee spotify_backfill.log
+
+    - name: Write RUN_SUMMARY to step summary
+      if: always()
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import os, re, json
+        from pathlib import Path
+
+        log_path = Path("spotify_backfill.log")
+        text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+
+        def last_match(pattern, default="n/a"):
+            m = re.findall(pattern, text, flags=re.MULTILINE)
+            return m[-1].strip() if m else default
+
+        state_path = Path("backfill_state.json")
+        state = {}
+        if state_path.exists():
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception:
+                state = {}
+
+        groups = last_match(r"📊 Итог:\s*(\d+)\s*групп обработано")
+        api_req = last_match(r"API запросов:\s*(\d+)")
+        excluded = last_match(r"Excluded \(notfound cache\):\s*(\d+)")
+        found = last_match(r"Найдено:\s*(.+)")
+        total_proc = last_match(r"total_processed \(накопительно\):\s*(\d+)", str(state.get("total_processed", "n/a")))
+        nf_cache = last_match(r"notfound cache:\s*(\d+)\s*записей")
+        new_cursor = last_match(r"Новый cursor:\s*(\d+)", str(state.get("cursor", "n/a")))
+        ban_until = last_match(r"ban_until:\s*(\S+)", str(state.get("ban_until") or "none"))
+        ban_active = "yes" if ("BAN ACTIVE" in text or "🚫 429" in text) else "no"
+        cooldowns = len(re.findall(r"Mid-run cooldown", text))
+        status_429 = len(re.findall(r"\b429\b", text))
+        status_503 = len(re.findall(r"\b503\b", text))
+
+        summary = {
+            "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+            "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+            "outcome": "${{ steps.backfill_run.outcome }}",
+            "cache_hit": os.environ.get("CACHE_HIT", ""),
+            "groups_processed": groups,
+            "api_requests": api_req,
+            "excluded_notfound": excluded,
+            "found": found,
+            "total_processed": total_proc,
+            "notfound_cache_size": nf_cache,
+            "new_cursor": new_cursor,
+            "ban_active": ban_active,
+            "ban_until": ban_until,
+            "cooldowns_triggered": cooldowns,
+            "count_429": status_429,
+            "count_503": status_503,
+        }
+
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as f:
+                f.write("### Backfill Spotify Metadata Summary\n\n")
+                f.write("```json\nRUN_SUMMARY " + json.dumps(summary, ensure_ascii=False) + "\n```\n")
+        PY
+      env:
+        CACHE_HIT: ${{ steps.cache_state.outputs.cache-hit }}
