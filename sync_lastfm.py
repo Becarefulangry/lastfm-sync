@@ -14,6 +14,9 @@ BUFFER = timedelta(minutes=BUFFER_MINUTES)
 
 MAX_REQUESTS = 10
 MAX_RETRIES = 3
+
+PROPAGATE_CHUNK_SIZE = int(os.environ.get('PROPAGATE_CHUNK_SIZE', '25'))
+PROPAGATE_PAUSE_SEC = float(os.environ.get('PROPAGATE_PAUSE_SEC', '0.5'))
 # =====================
 
 def _format_buffer(td):
@@ -289,9 +292,21 @@ def insert_into_db(tracks):
     except Exception as e:
         print(f"❌ Ошибка подключения к БД: {e}")
         return 0
-    
-def propagate_known_metadata():
-    """Копирует track_id/isrc/album_type и release_year из уже заполненных строк в NULL-строки."""
+
+def _iter_chunks(items, size):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+def propagate_known_metadata(tracks=None):
+    """Копирует известные метаданные чанками по артистам из текущего прогона."""
+    artists = sorted({
+        (t.get('artist') or '').strip()
+        for t in (tracks or [])
+        if (t.get('artist') or '').strip()
+    })
+    if not artists:
+        return
+
     conn = psycopg2.connect(
         host=SUPABASE_CONFIG['host'],
         port=SUPABASE_CONFIG['port'],
@@ -302,55 +317,109 @@ def propagate_known_metadata():
         connect_timeout=10,
     )
     cur = conn.cursor()
+    n1 = n2 = n3 = n4 = 0
     try:
-        # 1) track_id/isrc/album_type по (artist, track)
-        cur.execute("""
-            UPDATE public.scrobbles AS s
-            SET track_id = COALESCE(s.track_id, known.track_id),
-                album_id = COALESCE(s.album_id, known.album_id),
-                primary_artist_id = COALESCE(s.primary_artist_id, known.primary_artist_id),
-                isrc = COALESCE(s.isrc, known.isrc),
-                album_type = COALESCE(s.album_type, known.album_type)
-            FROM (
-                SELECT artist, track,
-                       MIN(track_id) AS track_id,
-                       MIN(album_id) AS album_id,
-                       MIN(primary_artist_id) AS primary_artist_id,
-                       MIN(isrc) AS isrc,
-                       MIN(album_type) AS album_type
-                FROM public.scrobbles
-                WHERE track_id IS NOT NULL
-                GROUP BY artist, track
-            ) AS known
-            WHERE s.artist = known.artist
-              AND s.track = known.track
-              AND s.track_id IS NULL;
-        """)
-        n1 = cur.rowcount
+        for chunk in _iter_chunks(artists, PROPAGATE_CHUNK_SIZE):
+            # 1) track_id/isrc/album_type по (artist, track) в рамках чанка артистов
+            cur.execute("""
+                WITH known AS (
+                    SELECT artist, track,
+                           MIN(track_id) AS track_id,
+                           MIN(album_id) AS album_id,
+                           MIN(primary_artist_id) AS primary_artist_id,
+                           MIN(isrc) AS isrc,
+                           MIN(album_type) AS album_type
+                    FROM public.scrobbles
+                    WHERE artist = ANY(%s)
+                      AND track_id IS NOT NULL
+                    GROUP BY artist, track
+                )
+                UPDATE public.scrobbles AS s
+                SET track_id = COALESCE(s.track_id, known.track_id),
+                    album_id = COALESCE(s.album_id, known.album_id),
+                    primary_artist_id = COALESCE(s.primary_artist_id, known.primary_artist_id),
+                    isrc = COALESCE(s.isrc, known.isrc),
+                    album_type = COALESCE(s.album_type, known.album_type)
+                FROM known
+                WHERE s.artist = known.artist
+                  AND s.track = known.track
+                  AND s.track_id IS NULL;
+            """, (chunk,))
+            n1 += cur.rowcount
 
-        # 2) release_year по (artist, album)
-        cur.execute("""
-            UPDATE public.scrobbles AS s
-            SET release_year = known.release_year
-            FROM (
-                SELECT artist, album, MIN(release_year) AS release_year
-                FROM public.scrobbles
-                WHERE release_year IS NOT NULL
-                GROUP BY artist, album
-            ) AS known
-            WHERE s.artist = known.artist
-              AND s.album = known.album
-              AND s.release_year IS NULL;
-        """)
-        n2 = cur.rowcount
-        conn.commit()
-        print(f"🔗 Propagated: {n1} строк track_id, {n2} строк release_year")
+            # 2) release_year по (artist, album) в рамках чанка артистов
+            cur.execute("""
+                WITH known AS (
+                    SELECT artist, album, MIN(release_year) AS release_year
+                    FROM public.scrobbles
+                    WHERE artist = ANY(%s)
+                      AND btrim(album) <> ''
+                      AND release_year IS NOT NULL
+                    GROUP BY artist, album
+                )
+                UPDATE public.scrobbles AS s
+                SET release_year = known.release_year
+                FROM known
+                WHERE s.artist = known.artist
+                  AND s.album = known.album
+                  AND s.release_year IS NULL;
+            """, (chunk,))
+            n2 += cur.rowcount
+
+            # 3) primary_artist_id по artist (только если однозначный ID у артиста)
+            cur.execute("""
+                WITH unique_artist AS (
+                    SELECT artist, MIN(primary_artist_id) AS primary_artist_id
+                    FROM public.scrobbles
+                    WHERE artist = ANY(%s)
+                      AND primary_artist_id IS NOT NULL
+                    GROUP BY artist
+                    HAVING COUNT(DISTINCT primary_artist_id) = 1
+                )
+                UPDATE public.scrobbles AS s
+                SET primary_artist_id = u.primary_artist_id
+                FROM unique_artist AS u
+                WHERE s.artist = u.artist
+                  AND s.primary_artist_id IS NULL;
+            """, (chunk,))
+            n3 += cur.rowcount
+
+            # 4) album_id и album_type по (artist, album)
+            cur.execute("""
+                WITH known_album AS (
+                    SELECT artist, album,
+                           MIN(album_id) AS album_id,
+                           MIN(album_type) AS album_type
+                    FROM public.scrobbles
+                    WHERE artist = ANY(%s)
+                      AND btrim(album) <> ''
+                      AND (album_id IS NOT NULL OR album_type IS NOT NULL)
+                    GROUP BY artist, album
+                )
+                UPDATE public.scrobbles AS s
+                SET album_id = COALESCE(s.album_id, k.album_id),
+                    album_type = COALESCE(s.album_type, k.album_type)
+                FROM known_album AS k
+                WHERE s.artist = k.artist
+                  AND s.album = k.album
+                  AND (s.album_id IS NULL OR s.album_type IS NULL);
+            """, (chunk,))
+            n4 += cur.rowcount
+
+            conn.commit()
+            if PROPAGATE_PAUSE_SEC > 0:
+                time.sleep(PROPAGATE_PAUSE_SEC)
+
+        print(
+            f"🔗 Propagated ({len(artists)} artists): "
+            f"{n1} track_id, {n2} release_year, {n3} primary_artist_id, {n4} album_meta"
+        )
     except Exception as e:
         print(f"⚠️ Ошибка propagate: {e}")
         conn.rollback()
     finally:
         cur.close()
-        conn.close()    
+        conn.close()
 
 def main():
     print("=" * 60)
@@ -385,9 +454,8 @@ def main():
         new_tracks.sort(key=lambda x: x['play_date'])
         inserted = insert_into_db(new_tracks)
         print(f"\n✅ Синхронизация завершена. Добавлено {inserted} записей.")
-        # ↓ ДОБАВИТЬ
         if inserted > 0:
-            propagate_known_metadata()
+            propagate_known_metadata(new_tracks)
     else:
         print("\n✅ Новых записей не найдено.")
 

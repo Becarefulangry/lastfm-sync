@@ -34,4 +34,6 @@ jobs:
           SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
           SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
           SYNC_BUFFER_MINUTES: "360"
+          PROPAGATE_CHUNK_SIZE: "25"
+          PROPAGATE_PAUSE_SEC: "0.5"
         run: python sync_lastfm.py
