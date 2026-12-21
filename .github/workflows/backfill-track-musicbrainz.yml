@@ -8,12 +8,6 @@ on:
         required: false
         default: 'true'
         type: string
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/backfill-track-musicbrainz.yml'
-      - 'backfill_track_musicbrainz.py'
 
 concurrency:
   group: backfill-track-musicbrainz-phase2
@@ -45,6 +39,7 @@ jobs:
 
       - name: Restore & save Phase 2 state & cache
         uses: actions/cache@v5
+        id: cache_state
         with:
           path: |
             phase2_mb_state.json
@@ -54,6 +49,7 @@ jobs:
             mb-track-state-v1-
 
       - name: Run track-based backfill script
+        id: backfill_run
         env:
           USE_SUPABASE: "true"
           SUPABASE_HOST: ${{ secrets.SUPABASE_HOST }}
@@ -68,7 +64,64 @@ jobs:
           MB_MID_PAUSE_SEC: "180"
           MB_RATE_LIMIT: "3.2"
           MB_MAX_RUNTIME_SEC: "2700"
-        run: python backfill_track_musicbrainz.py
+        run: |
+          set -o pipefail
+          python backfill_track_musicbrainz.py | tee mb_backfill.log
+
+      - name: Write RUN_SUMMARY to step summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, json
+          from pathlib import Path
+
+          log_path = Path("mb_backfill.log")
+          text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+
+          m = re.findall(
+              r"📊 Итог:\s*обработано\s*(\d+),\s*API=(\d+),\s*503-skip=(\d+),\s*найдено\s*(\d+)\s*пар\s*\((\d+)\s*строк обновлено\)",
+              text,
+          )
+          last_summary = m[-1] if m else ("n/a", "n/a", "n/a", "n/a", "n/a")
+
+          state_m = re.findall(
+              r"last_id:\s*(\d+),\s*total_processed:\s*(\d+)",
+              text,
+          )
+          last_id, total_proc = state_m[-1] if state_m else ("n/a", "n/a")
+
+          cache_m = re.findall(
+              r"cache_size:\s*(\d+)\s*записей,\s*с годом:\s*(\d+)",
+              text,
+          )
+          cache_size, cache_with_year = cache_m[-1] if cache_m else ("n/a", "n/a")
+
+          summary = {
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              "outcome": "${{ steps.backfill_run.outcome }}",
+              "cache_hit": os.environ.get("CACHE_HIT", ""),
+              "processed": last_summary[0],
+              "api_requests": last_summary[1],
+              "skip_503": last_summary[2],
+              "pairs_found": last_summary[3],
+              "rows_updated": last_summary[4],
+              "last_id": last_id,
+              "total_processed": total_proc,
+              "cache_size": cache_size,
+              "cache_with_year": cache_with_year,
+              "stopped_by_503": "yes" if "5 подряд 503" in text else "no",
+          }
+
+          gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if gh_summary:
+              with open(gh_summary, "a", encoding="utf-8") as f:
+                  f.write("### Backfill Track MusicBrainz Summary\n\n")
+                  f.write("```json\nRUN_SUMMARY " + json.dumps(summary, ensure_ascii=False) + "\n```\n")
+          PY
+        env:
+          CACHE_HIT: ${{ steps.cache_state.outputs.cache-hit }}
 
       - name: Upload SQL chunks artifact (only when WRITE_SQL=1)
         if: always() && env.WRITE_SQL == '1'
