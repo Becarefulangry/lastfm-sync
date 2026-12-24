@@ -28,7 +28,7 @@ DB_CONFIG = {
 # ===== НАСТРОЙКИ =====
 TABLE = "public.scrobbles"
 BATCH_SIZE = int(os.environ.get('DZ_BATCH_SIZE', '15000'))
-MAX_PAIRS = int(os.environ.get('DZ_MAX_PAIRS', '2500'))          # под cron-job.org раз в час (с запасом)
+MAX_PAIRS = int(os.environ.get('DZ_MAX_PAIRS', '3000'))          # под cron-job.org раз в час (с запасом)
 RATE_LIMIT = float(os.environ.get('DZ_RATE_LIMIT', '0.6'))      # базовый интервал между запросами к Deezer (сек)
 SAVE_EVERY_PAIRS = int(os.environ.get('DZ_SAVE_EVERY', '50'))   # как часто сохранять локальный кэш/стейт
 FLUSH_EVERY_PAIRS = int(os.environ.get('DZ_FLUSH_EVERY', '1000')) # как часто сбрасывать накопленные апдейты в Supabase
