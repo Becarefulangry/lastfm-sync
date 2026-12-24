@@ -48,7 +48,7 @@ jobs:
           SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
           SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
           DZ_BATCH_SIZE: "15000"
-          DZ_MAX_PAIRS: "500"
+          DZ_MAX_PAIRS: "1500"
           DZ_FLUSH_EVERY: "500"
           DZ_SAVE_EVERY: "50"
           DZ_RATE_LIMIT: "0.6"
