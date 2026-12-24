@@ -52,7 +52,7 @@ jobs:
           DZ_FLUSH_EVERY: "1000"
           DZ_SAVE_EVERY: "50"
           DZ_RATE_LIMIT: "0.6"
-          DZ_MAX_RUNTIME_SEC: "2400"
+          DZ_MAX_RUNTIME_SEC: "3000"
           DZ_MAX_CONSEC_ERRORS: "5"
           DZ_COLLECT_ALBUM_TYPE: "1"
           DZ_COLLECT_ISRC: "0"
