@@ -5,9 +5,9 @@ import time
 import random
 import requests
 import psycopg2
+from psycopg2.extras import execute_values
 from datetime import datetime, timezone
 
-# Поддержка локального запуска с .env (если есть python-dotenv)
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -28,12 +28,14 @@ DB_CONFIG = {
 # ===== НАСТРОЙКИ =====
 TABLE = "public.scrobbles"
 BATCH_SIZE = int(os.environ.get('DZ_BATCH_SIZE', '15000'))
-MAX_PAIRS = int(os.environ.get('DZ_MAX_PAIRS', '120'))         # макс. новых пар за 1 запуск
-RATE_LIMIT = float(os.environ.get('DZ_RATE_LIMIT', '0.6'))     # базовый интервал между запросами к Deezer (сек)
-BLOCK_SIZE = int(os.environ.get('DZ_BLOCK_SIZE', '30'))        # размер блока перед короткой паузой
-MID_PAUSE_SEC = int(os.environ.get('DZ_MID_PAUSE_SEC', '30'))  # базовая пауза между блоками (сек)
-MAX_RUNTIME_SEC = int(os.environ.get('DZ_MAX_RUNTIME_SEC', '2400'))  # 40 мин запас до следующего часового слота
+MAX_PAIRS = int(os.environ.get('DZ_MAX_PAIRS', '250'))          # под cron-job.org раз в час (с запасом)
+RATE_LIMIT = float(os.environ.get('DZ_RATE_LIMIT', '0.6'))      # базовый интервал между запросами к Deezer (сек)
+SAVE_EVERY_PAIRS = int(os.environ.get('DZ_SAVE_EVERY', '50'))   # как часто сохранять локальный кэш/стейт
+FLUSH_EVERY_PAIRS = int(os.environ.get('DZ_FLUSH_EVERY', '500')) # как часто сбрасывать накопленные апдейты в Supabase
+MAX_RUNTIME_SEC = int(os.environ.get('DZ_MAX_RUNTIME_SEC', '2400'))
 MAX_CONSEC_ERRORS = int(os.environ.get('DZ_MAX_CONSEC_ERRORS', '5'))
+COLLECT_ALBUM_TYPE = os.environ.get('DZ_COLLECT_ALBUM_TYPE', '1') == '1'
+COLLECT_ISRC = os.environ.get('DZ_COLLECT_ISRC', '0') == '1'    # по умолчанию выкл, чтобы не мешать источникам
 
 BASE_DIR = os.getcwd()
 CACHE_FILE = os.path.join(BASE_DIR, "phase2_deezer_cache.json")
@@ -77,8 +79,21 @@ def save_json(data, path):
     os.replace(tmp, path)
 
 
+def connect_db():
+    return psycopg2.connect(**DB_CONFIG)
+
+
+def close_db_quietly(conn):
+    if conn is None:
+        return
+    try:
+        if not conn.closed:
+            conn.close()
+    except Exception:
+        pass
+
+
 def deezer_get(url, params=None):
-    """Запрос к Deezer API с джиттером и обработкой 429/ошибок."""
     start = time.time()
     try:
         r = requests.get(url, params=params, timeout=15)
@@ -97,10 +112,9 @@ def deezer_get(url, params=None):
     except Exception as e:
         return None, f"json:{e}"
 
-    # Deezer иногда возвращает ошибку квоты внутри JSON с HTTP 200
     if isinstance(data, dict) and data.get("error"):
         err_code = data["error"].get("code")
-        if err_code == 4:  # Quota limit exceeded
+        if err_code == 4:
             return None, "429"
         return None, f"api_err:{err_code}"
 
@@ -114,8 +128,8 @@ def deezer_get(url, params=None):
 
 def deezer_track_search(artist, track):
     """
-    Поиск трека в Deezer: GET /search/track?q=artist:"X" track:"Y"
-    Для подходящих кандидатов тянем /album/{id} и берём MIN(release_year).
+    Возвращает (meta_dict_or_None, err_or_None).
+    meta_dict: {'year': int|None, 'album_type': str|None, 'isrc': str|None}
     """
     clean_artist = artist.replace('"', ' ').strip()
     clean_track = track.replace('"', ' ').strip()
@@ -127,100 +141,197 @@ def deezer_track_search(artist, track):
 
     items = (data or {}).get("data") or []
     album_ids = []
+    best_isrc = None
+
     for item in items:
         da = (item.get("artist") or {}).get("name") or ""
         dt = item.get("title") or ""
         if match_str(artist, da, 0.8) and match_str(track, dt, 0.75):
+            if COLLECT_ISRC and not best_isrc:
+                isrc = item.get("isrc")
+                if isinstance(isrc, str) and len(isrc) >= 10:
+                    best_isrc = isrc.strip()
             alb = item.get("album") or {}
             aid = alb.get("id")
             if aid and aid not in album_ids:
                 album_ids.append(aid)
-        if len(album_ids) >= 3:  # не тратим лишние запросы на десятки переизданий
+        if len(album_ids) >= 3:
             break
 
     if not album_ids:
-        return None, None
+        return {'year': None, 'album_type': None, 'isrc': best_isrc}, None
 
     years = []
+    album_types = []
+    current_year = datetime.now().year + 1
+
     for aid in album_ids:
         alb_data, err2 = deezer_get(f"https://api.deezer.com/album/{aid}")
         if err2:
             if err2 == "429":
                 return None, "429"
             continue
-        rd = (alb_data or {}).get("release_date") or ""
+        alb_json = alb_data or {}
+        rd = alb_json.get("release_date") or ""
         if len(rd) >= 4 and rd[:4].isdigit():
             y = int(rd[:4])
-            if 1900 <= y <= datetime.now().year + 1:
+            if 1900 <= y <= current_year:
                 years.append(y)
+        rt = alb_json.get("record_type")
+        if rt:
+            album_types.append(str(rt).lower().strip())
 
-    if not years:
-        return None, None
-    return min(years), None
+    year = min(years) if years else None
+    album_type = album_types[0] if album_types else None
+    return {
+        'year': year,
+        'album_type': album_type if COLLECT_ALBUM_TYPE else None,
+        'isrc': best_isrc if COLLECT_ISRC else None,
+    }, None
 
 
-def fetch_batch_desc(conn, cursor_id):
-    """
-    Берём пары (artist, album) без года СВЕРХУ ВНИЗ (ORDER BY MAX(id) DESC),
-    навстречу MusicBrainz Phase 2.
-    Для каждой пары берём самый частый трек.
-    """
+def fetch_batch_desc(cursor_id):
+    """Открывает соединение только на время SELECT и сразу закрывает."""
     t0 = time.time()
-    cur = conn.cursor()
-    if cursor_id is None:
-        cur.execute(f"""
-            SELECT artist, album, MAX(id) AS top_id,
-                   (ARRAY_AGG(track ORDER BY track))[1] AS sample_track
-            FROM {TABLE}
-            WHERE release_year IS NULL
-              AND artist IS NOT NULL AND artist <> ''
-              AND album IS NOT NULL AND album <> ''
-              AND track IS NOT NULL AND track <> ''
-            GROUP BY artist, album
-            ORDER BY top_id DESC
-            LIMIT %s
-        """, (BATCH_SIZE,))
-    else:
-        cur.execute(f"""
-            SELECT artist, album, MAX(id) AS top_id,
-                   (ARRAY_AGG(track ORDER BY track))[1] AS sample_track
-            FROM {TABLE}
-            WHERE release_year IS NULL
-              AND id < %s
-              AND artist IS NOT NULL AND artist <> ''
-              AND album IS NOT NULL AND album <> ''
-              AND track IS NOT NULL AND track <> ''
-            GROUP BY artist, album
-            ORDER BY top_id DESC
-            LIMIT %s
-        """, (cursor_id, BATCH_SIZE))
-    rows = cur.fetchall()
-    cur.close()
+    conn = connect_db()
+    try:
+        cur = conn.cursor()
+        try:
+            if cursor_id is None:
+                cur.execute(f"""
+                    SELECT artist, album, MAX(id) AS top_id,
+                           (ARRAY_AGG(track ORDER BY track))[1] AS sample_track
+                    FROM {TABLE}
+                    WHERE release_year IS NULL
+                      AND artist IS NOT NULL AND artist <> ''
+                      AND album IS NOT NULL AND album <> ''
+                      AND track IS NOT NULL AND track <> ''
+                    GROUP BY artist, album
+                    ORDER BY top_id DESC
+                    LIMIT %s
+                """, (BATCH_SIZE,))
+            else:
+                cur.execute(f"""
+                    SELECT artist, album, MAX(id) AS top_id,
+                           (ARRAY_AGG(track ORDER BY track))[1] AS sample_track
+                    FROM {TABLE}
+                    WHERE release_year IS NULL
+                      AND id < %s
+                      AND artist IS NOT NULL AND artist <> ''
+                      AND album IS NOT NULL AND album <> ''
+                      AND track IS NOT NULL AND track <> ''
+                    GROUP BY artist, album
+                    ORDER BY top_id DESC
+                    LIMIT %s
+                """, (cursor_id, BATCH_SIZE))
+            rows = cur.fetchall()
+        finally:
+            cur.close()
+    finally:
+        close_db_quietly(conn)
+
     print(f"⏱️ fetch_batch_desc выполнен за {time.time() - t0:.2f}s (строк: {len(rows)})", flush=True)
     return rows
 
 
-def apply_years_batch(conn, batch):
-    if not batch:
+def flush_updates_to_db(pending_updates, max_retries=2):
+    """
+    Открывает свежее соединение только на время батч-UPDATE и закрывает его.
+    pending_updates: list of (artist, album, year, album_type, isrc)
+    """
+    if not pending_updates:
         return 0
-    cur = conn.cursor()
-    updated = 0
-    try:
-        for artist, album, year in batch:
-            cur.execute(f"""
-                UPDATE {TABLE}
-                SET release_year = COALESCE(release_year, %s)
-                WHERE artist = %s AND album = %s AND release_year IS NULL
-            """, (year, artist, album))
-            updated += cur.rowcount
-        conn.commit()
-    except Exception as e:
-        conn.rollback()
-        print(f"⚠️ Ошибка apply_years_batch: {e}", flush=True)
-        return -1
-    finally:
-        cur.close()
-    return updated
+
+    attempt = 0
+    while True:
+        conn = None
+        try:
+            conn = connect_db()
+            cur = conn.cursor()
+
+            # 1. Годы и album_type по паре (artist, album) через временную таблицу + execute_values
+            year_rows = [
+                (a, al, y, at)
+                for (a, al, y, at, _) in pending_updates
+                if y is not None or at is not None
+            ]
+            updated = 0
+            if year_rows:
+                cur.execute("""
+                    CREATE TEMP TABLE tmp_dz_meta (
+                        artist TEXT,
+                        album TEXT,
+                        year INT,
+                        album_type TEXT
+                    ) ON COMMIT DROP;
+                """)
+                execute_values(
+                    cur,
+                    "INSERT INTO tmp_dz_meta (artist, album, year, album_type) VALUES %s",
+                    year_rows,
+                    page_size=500,
+                )
+                cur.execute(f"""
+                    UPDATE {TABLE} s
+                    SET
+                        release_year = COALESCE(s.release_year, t.year),
+                        album_type   = COALESCE(s.album_type, t.album_type)
+                    FROM tmp_dz_meta t
+                    WHERE s.artist = t.artist
+                      AND s.album = t.album
+                      AND (
+                            (t.year IS NOT NULL AND s.release_year IS NULL)
+                         OR (t.album_type IS NOT NULL AND s.album_type IS NULL)
+                      )
+                """)
+                updated += cur.rowcount
+
+            # 2. Опционально ISRC (только если включено и isrc ещё пустой)
+            if COLLECT_ISRC:
+                isrc_rows = [
+                    (a, al, isrc)
+                    for (a, al, _, _, isrc) in pending_updates
+                    if isrc
+                ]
+                if isrc_rows:
+                    cur.execute("""
+                        CREATE TEMP TABLE tmp_dz_isrc (
+                            artist TEXT,
+                            album TEXT,
+                            isrc TEXT
+                        ) ON COMMIT DROP;
+                    """)
+                    execute_values(
+                        cur,
+                        "INSERT INTO tmp_dz_isrc (artist, album, isrc) VALUES %s",
+                        isrc_rows,
+                        page_size=500,
+                    )
+                    cur.execute(f"""
+                        UPDATE {TABLE} s
+                        SET isrc = COALESCE(s.isrc, t.isrc)
+                        FROM tmp_dz_isrc t
+                        WHERE s.artist = t.artist
+                          AND s.album = t.album
+                          AND s.isrc IS NULL
+                    """)
+                    updated += cur.rowcount
+
+            conn.commit()
+            cur.close()
+            return updated
+
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+            attempt += 1
+            print(f"⚠️ Обрыв соединения при flush (попытка {attempt}/{max_retries + 1}): {e}", flush=True)
+            if attempt > max_retries:
+                return -1
+            time.sleep(min(3 * attempt, 10))
+        except Exception as e:
+            print(f"⚠️ Ошибка flush_updates_to_db: {e}", flush=True)
+            return -1
+        finally:
+            close_db_quietly(conn)
 
 
 def main():
@@ -233,21 +344,21 @@ def main():
     })
 
     print(
-        f"### PHASE 2: DEEZER TRACK-BASED SEARCH (DESC, DIRECT SUPABASE UPDATE)\n"
-        f"    BATCH_SIZE={BATCH_SIZE}, MAX_PAIRS={MAX_PAIRS}, BLOCK_SIZE={BLOCK_SIZE}, "
-        f"MID_PAUSE_SEC={MID_PAUSE_SEC}, RATE_LIMIT={RATE_LIMIT}s",
+        f"### PHASE 2: DEEZER TRACK-BASED SEARCH (DESC, EPHEMERAL DB FLUSH)\n"
+        f"    BATCH_SIZE={BATCH_SIZE}, MAX_PAIRS={MAX_PAIRS}, FLUSH_EVERY={FLUSH_EVERY_PAIRS}, "
+        f"RATE_LIMIT={RATE_LIMIT}s, album_type={COLLECT_ALBUM_TYPE}, isrc={COLLECT_ISRC}",
         flush=True,
     )
 
-    conn = psycopg2.connect(**DB_CONFIG)
-    rows = fetch_batch_desc(conn, state.get('cursor_id'))
-
+    rows = fetch_batch_desc(state.get('cursor_id'))
     if not rows:
         print("✅ Новых пар без года не осталось (или курсор дошёл до дна)", flush=True)
-        conn.close()
         return
 
-    with_year_before = sum(1 for v in cache.values() if v is not None)
+    with_year_before = sum(
+        1 for v in cache.values()
+        if (isinstance(v, dict) and v.get('year') is not None) or (isinstance(v, int))
+    )
     print(f"📂 Кэш: {len(cache)} записей, с годом: {with_year_before}, cursor_id={state.get('cursor_id')}", flush=True)
 
     processed = 0
@@ -255,7 +366,7 @@ def main():
     found_pairs = 0
     found_rows = 0
     consec_err = 0
-    found_batch = []
+    pending_updates = []
     new_cursor = state.get('cursor_id')
 
     try:
@@ -273,7 +384,7 @@ def main():
                 continue
 
             api_calls += 1
-            year, err = deezer_track_search(artist, track)
+            meta, err = deezer_track_search(artist, track)
 
             if err:
                 consec_err += 1
@@ -286,38 +397,44 @@ def main():
                 continue
 
             consec_err = 0
-            cache[key] = year
+            cache[key] = meta
             processed += 1
             state['total_processed'] = state.get('total_processed', 0) + 1
             state['cursor_id'] = new_cursor
 
-            if year is not None:
-                found_pairs += 1
-                found_batch.append((artist, album, year))
+            if meta and (meta.get('year') is not None or meta.get('album_type') or meta.get('isrc')):
+                if meta.get('year') is not None:
+                    found_pairs += 1
+                pending_updates.append((
+                    artist,
+                    album,
+                    meta.get('year'),
+                    meta.get('album_type'),
+                    meta.get('isrc'),
+                ))
 
-            if BLOCK_SIZE > 0 and processed < MAX_PAIRS and processed % BLOCK_SIZE == 0:
-                if found_batch:
-                    n = apply_years_batch(conn, found_batch)
-                    if n > 0:
-                        found_rows += n
-                    found_batch = []
+            if len(pending_updates) >= FLUSH_EVERY_PAIRS:
+                n = flush_updates_to_db(pending_updates)
+                if n > 0:
+                    found_rows += n
+                pending_updates = []
+
+            if SAVE_EVERY_PAIRS > 0 and processed % SAVE_EVERY_PAIRS == 0:
                 save_json(cache, CACHE_FILE)
                 save_json(state, STATE_FILE)
-                pause_for = MID_PAUSE_SEC + random.randint(5, 20)
-                if MAX_RUNTIME_SEC - (time.time() - run_started) > pause_for + 30:
-                    print(f"   ☕ Блок {BLOCK_SIZE} завершён ({processed}/{MAX_PAIRS}). Пауза {pause_for}s...", flush=True)
-                    time.sleep(pause_for)
     finally:
-        if found_batch:
-            n = apply_years_batch(conn, found_batch)
+        if pending_updates:
+            n = flush_updates_to_db(pending_updates)
             if n > 0:
                 found_rows += n
         state['last_run'] = datetime.now(timezone.utc).isoformat()
         save_json(cache, CACHE_FILE)
         save_json(state, STATE_FILE)
-        conn.close()
 
-    with_year_after = sum(1 for v in cache.values() if v is not None)
+    with_year_after = sum(
+        1 for v in cache.values()
+        if (isinstance(v, dict) and v.get('year') is not None) or (isinstance(v, int))
+    )
     print(f"📊 Итог: обработано {processed}, API={api_calls}, найдено {found_pairs} пар ({found_rows} строк обновлено)", flush=True)
     print(f"   cursor_id: {state.get('cursor_id')}, total_processed: {state.get('total_processed')}", flush=True)
     print(f"   cache_size: {len(cache)} записей, с годом: {with_year_after}", flush=True)

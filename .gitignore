@@ -33,9 +33,14 @@ check_lastfm_vs_db.py
 export_to_csv_final.py
 sync_scrobbles_only.py
 backfill_track_discogs.py
+backfill_deezer.py
+backfill_discogs.py
 phase2_discogs_*.json
 phase2_discogs_part_*.sql
 phase2_mb_*.json
 phase2_mb_part_*.sql
 check_spotify_cooldown.py
 .spotify_cache.*
+
+backfill_deezer.py
+backfill_discogs.py
