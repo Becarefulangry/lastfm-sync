@@ -44,3 +44,6 @@ check_spotify_cooldown.py
 
 backfill_deezer.py
 backfill_discogs.py
+
+phase2_deezer_cache.json
+phase2_deezer_state.json
