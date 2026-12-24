@@ -52,11 +52,11 @@ jobs:
         SUPABASE_DATABASE: ${{ secrets.SUPABASE_DATABASE }}
         SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
         SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
-        SPOTIFY_BATCH_SIZE: "45"
-        SPOTIFY_RATE_LIMIT: "30.0"
-        SPOTIFY_COOLDOWN_AFTER: "15"
-        SPOTIFY_COOLDOWN_SEC: "300"
-        SPOTIFY_STARTUP_DELAY: "120"
+        SPOTIFY_BATCH_SIZE: "40"
+        SPOTIFY_RATE_LIMIT: "35.0"
+        SPOTIFY_COOLDOWN_AFTER: "10"
+        SPOTIFY_COOLDOWN_SEC: "180"
+        SPOTIFY_STARTUP_DELAY: "60"
         USE_BROWSER_HEADERS: "1"
       run: |
         set -o pipefail
