@@ -1,8 +1,6 @@
 name: Backfill Track Deezer (Phase 2)
 
 on:
-  schedule:
-    - cron: '15 * * * *'   # раз в час на 15-й минуте (не совпадает с MB и sync.yml)
   workflow_dispatch:
 
 concurrency:
@@ -37,9 +35,9 @@ jobs:
           path: |
             phase2_deezer_cache.json
             phase2_deezer_state.json
-          key: dz-track-state-v1-${{ github.run_id }}
+          key: dz-track-phase2-v1-${{ github.run_id }}
           restore-keys: |
-            dz-track-state-v1-
+            dz-track-phase2-v1-
 
       - name: Run Deezer Phase 2 track-based backfill
         env:
@@ -50,11 +48,14 @@ jobs:
           SUPABASE_USER: ${{ secrets.SUPABASE_USER }}
           SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
           DZ_BATCH_SIZE: "15000"
-          DZ_MAX_PAIRS: "120"
-          DZ_BLOCK_SIZE: "30"
-          DZ_MID_PAUSE_SEC: "30"
+          DZ_MAX_PAIRS: "500"
+          DZ_FLUSH_EVERY: "500"
+          DZ_SAVE_EVERY: "50"
           DZ_RATE_LIMIT: "0.6"
           DZ_MAX_RUNTIME_SEC: "2400"
+          DZ_MAX_CONSEC_ERRORS: "5"
+          DZ_COLLECT_ALBUM_TYPE: "1"
+          DZ_COLLECT_ISRC: "0"
         run: |
           set -o pipefail
           python backfill_track_deezer.py | tee dz_backfill.log
@@ -66,4 +67,4 @@ jobs:
           path: |
             phase2_deezer_cache.json
             phase2_deezer_state.json
-          key: dz-track-state-v1-${{ github.run_id }}
+          key: dz-track-phase2-v1-${{ github.run_id }}
