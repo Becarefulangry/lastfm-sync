@@ -62,8 +62,8 @@ jobs:
           MB_MAX_PAIRS: "45"
           MB_BLOCK_SIZE: "15"
           MB_MID_PAUSE_SEC: "180"
-          MB_RATE_LIMIT: "3.2"
-          MB_MAX_RUNTIME_SEC: "2700"
+          MB_RATE_LIMIT: "3.5"
+          MB_MAX_RUNTIME_SEC: "2800"
         run: |
           set -o pipefail
           python backfill_track_musicbrainz.py | tee mb_backfill.log
