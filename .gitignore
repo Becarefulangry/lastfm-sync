@@ -5,6 +5,7 @@
 __pycache__/
 *.pyc
 .spotify_cache
+.spotify_cache.*
 
 spotify_auth.py
 test_spotify.py
@@ -18,11 +19,21 @@ deezer_cache.json
 deezer_backfill_part_*.sql
 discogs_cache.json
 discogs_backfill_part_*.sql
+phase2_deezer_cache.json
+phase2_deezer_state.json
+phase2_spotify_album_state.json
+phase2_spotify_album_cache.json
 backfill_state.json
+discogs_state.json
+phase2_discogs_*.json
+phase2_discogs_part_*.sql
+phase2_mb_*.json
+phase2_mb_part_*.sql
+
 check_cooldown.py
+check_spotify_cooldown.py
 debug_backfill.py
 test_backfill_20.py
-discogs_state.json
 test_discogs.py
 
 backfill_musicbrainz.py
@@ -39,12 +50,3 @@ check_local_db.py
 check_lastfm_vs_db.py
 export_to_csv_final.py
 sync_scrobbles_only.py
-phase2_discogs_*.json
-phase2_discogs_part_*.sql
-phase2_mb_*.json
-phase2_mb_part_*.sql
-check_spotify_cooldown.py
-.spotify_cache.*
-
-phase2_deezer_cache.json
-phase2_deezer_state.json
