@@ -10,6 +10,7 @@ spotify_auth.py
 test_spotify.py
 diag_spotify.py
 sync.log
+
 # Backfill artifacts (не коммитим)
 musicbrainz_cache.json
 musicbrainz_backfill_part_*.sql
@@ -23,6 +24,12 @@ debug_backfill.py
 test_backfill_20.py
 discogs_state.json
 test_discogs.py
+
+backfill_musicbrainz.py
+backfill_deezer.py
+backfill_discogs.py
+backfill_track_discogs.py
+
 # Verification / one-off debug scripts
 verify_upload.py
 sync_lastfm_fixed.py
@@ -32,18 +39,12 @@ check_local_db.py
 check_lastfm_vs_db.py
 export_to_csv_final.py
 sync_scrobbles_only.py
-backfill_track_discogs.py
-backfill_deezer.py
-backfill_discogs.py
 phase2_discogs_*.json
 phase2_discogs_part_*.sql
 phase2_mb_*.json
 phase2_mb_part_*.sql
 check_spotify_cooldown.py
 .spotify_cache.*
-
-backfill_deezer.py
-backfill_discogs.py
 
 phase2_deezer_cache.json
 phase2_deezer_state.json
