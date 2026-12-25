@@ -62,8 +62,8 @@ jobs:
           SPOTIFY_BACKFILL_CLIENT_SECRET: ${{ secrets.SPOTIFY_BACKFILL_CLIENT_SECRET }}
           SPOTIFY_BACKFILL_REFRESH_TOKEN: ${{ secrets.SPOTIFY_BACKFILL_REFRESH_TOKEN }}
           SP_ALBUM_BATCH_SIZE: "25000"
-          SP_ALBUM_MAX_ALBUMS: ${{ inputs.max_albums || vars.SP_ALBUM_MAX_ALBUMS || '250' }}
-          SP_ALBUM_RATE_LIMIT: "1.2"
+          SP_ALBUM_MAX_ALBUMS: ${{ inputs.max_albums || vars.SP_ALBUM_MAX_ALBUMS || '50' }}
+          SP_ALBUM_RATE_LIMIT: "3"
           SP_ALBUM_STARTUP_DELAY_SEC: "30"
           SP_ALBUM_MAX_RUNTIME_SEC: "2100"
           SP_ALBUM_MAX_RETRY_AFTER_SEC: "600"

@@ -20,7 +20,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -34,10 +34,10 @@ load_dotenv()
 # ===== НАСТРОЙКИ =====
 TABLE = "public.scrobbles"
 BATCH_SIZE = int(os.environ.get("SP_ALBUM_BATCH_SIZE", "25000"))
-MAX_ALBUMS = int(os.environ.get("SP_ALBUM_MAX_ALBUMS", "250"))
+MAX_ALBUMS = int(os.environ.get("SP_ALBUM_MAX_ALBUMS", "60"))
 MIN_TRACKS_2026 = int(os.environ.get("SP_ALBUM_MIN_TRACKS_2026", "3"))
-RATE_LIMIT = float(os.environ.get("SP_ALBUM_RATE_LIMIT", "1.2"))
-STARTUP_DELAY_SEC = int(os.environ.get("SP_ALBUM_STARTUP_DELAY_SEC", "30"))
+RATE_LIMIT = float(os.environ.get("SP_ALBUM_RATE_LIMIT", "2.5"))
+STARTUP_DELAY_SEC = int(os.environ.get("SP_ALBUM_STARTUP_DELAY_SEC", "90"))
 MAX_RUNTIME_SEC = int(os.environ.get("SP_ALBUM_MAX_RUNTIME_SEC", "2100"))
 MAX_RETRY_AFTER_SEC = int(os.environ.get("SP_ALBUM_MAX_RETRY_AFTER_SEC", "600"))
 MAX_429_STOPS = int(os.environ.get("SP_ALBUM_MAX_429_STOPS", "1"))
@@ -161,7 +161,7 @@ class SpotifyAlbumClient:
         Возвращает (status, payload):
         - "ok": найден альбом {album_id, release_year, album_type, primary_artist_id, matched_name}
         - "not_found": альбом не найден
-        - "rate_limit_abort": Retry-After превысил MAX_RETRY_AFTER_SEC (жёсткий предохранитель)
+        - "rate_limit_abort": получен 429 (жёсткий предохранитель без эскалации бана)
         - "error": временная ошибка сети/API
         """
         queries = [f'album:"{album}" artist:"{artist}"']
@@ -191,9 +191,6 @@ class SpotifyAlbumClient:
                 self.count_429 += 1
                 retry_after = int(resp.headers.get("Retry-After", "60"))
                 print(f"   🛑 Spotify 429 (Retry-After={retry_after}s, limit={MAX_RETRY_AFTER_SEC}s)")
-                if retry_after > MAX_RETRY_AFTER_SEC:
-                    return "rate_limit_abort", {"retry_after": retry_after}
-                time.sleep(min(retry_after, MAX_RETRY_AFTER_SEC))
                 return "rate_limit_abort", {"retry_after": retry_after}
 
             if resp.status_code == 401:
@@ -255,10 +252,6 @@ class SpotifyAlbumClient:
 
 
 def fetch_album_queue(conn, seen_keys: set[str]) -> List[Dict[str, Any]]:
-    """
-    Формирует очередь уникальных (artist, album) без release_year,
-    идя от 2026 вниз по свежести play_date.
-    """
     sql = f"""
     WITH ranked_rows AS (
         SELECT
@@ -268,8 +261,7 @@ def fetch_album_queue(conn, seen_keys: set[str]) -> List[Dict[str, Any]]:
             play_date,
             primary_artist_id,
             album_id,
-            EXTRACT(YEAR FROM play_date)::int AS play_year,
-            COUNT(*) OVER (PARTITION BY artist, album) AS album_rows
+            EXTRACT(YEAR FROM play_date)::int AS play_year
         FROM {TABLE}
         WHERE release_year IS NULL
           AND artist IS NOT NULL AND btrim(artist) <> ''
@@ -327,7 +319,10 @@ def fetch_album_queue(conn, seen_keys: set[str]) -> List[Dict[str, Any]]:
     return queue
 
 
-def flush_updates_to_db(conn, updates: List[Tuple[Optional[int], Optional[str], Optional[str], Optional[str], str, str]]) -> int:
+def flush_updates_to_db(
+    conn,
+    updates: List[Tuple[Optional[int], Optional[str], Optional[str], Optional[str], str, str]],
+) -> int:
     if not updates or not WRITE_SQL:
         return 0
 
@@ -352,6 +347,7 @@ def flush_updates_to_db(conn, updates: List[Tuple[Optional[int], Optional[str], 
 
 def main() -> int:
     start_ts = time.time()
+    now_utc = datetime.now(timezone.utc)
     print("=" * 64)
     print("PHASE 2: SPOTIFY ALBUM-LEVEL BACKFILL (2026 -> DOWN)")
     print(
@@ -360,22 +356,46 @@ def main() -> int:
     )
     print("=" * 64)
 
+    state = load_json(
+        STATE_PATH,
+        {
+            "runs": 0,
+            "total_albums_checked": 0,
+            "last_run_at": None,
+            "ban_until": None,
+            "last_aborted_by_429": False,
+        },
+    )
+
+    ban_until_raw = state.get("ban_until")
+    if ban_until_raw:
+        try:
+            ban_until_dt = datetime.fromisoformat(ban_until_raw)
+            if now_utc < ban_until_dt:
+                rem = (ban_until_dt - now_utc).total_seconds()
+                print(f"⏸️ Активен ban_until={ban_until_raw} (осталось {rem:.0f}s) — пропускаю запросы")
+                return 0
+        except ValueError:
+            pass
+
     if STARTUP_DELAY_SEC > 0:
         print(f"⏳ Startup delay: {STARTUP_DELAY_SEC}s...")
         time.sleep(STARTUP_DELAY_SEC)
 
-    state = load_json(STATE_PATH, {"runs": 0, "total_albums_checked": 0, "last_run_at": None})
     cache: Dict[str, Any] = load_json(CACHE_PATH, {})
     seen_keys = {k for k, v in cache.items() if isinstance(v, dict) and v.get("status") in ("ok", "not_found")}
 
     client = SpotifyAlbumClient()
     conn = get_db_conn()
 
-    processed = 0
+    attempted = 0
     found = 0
     not_found = 0
+    errors = 0
     updated_rows_total = 0
     aborted_by_429 = False
+    aborted_on_album: Optional[str] = None
+    last_retry_after: Optional[int] = None
     pending_updates: List[Tuple[Optional[int], Optional[str], Optional[str], Optional[str], str, str]] = []
 
     try:
@@ -392,12 +412,17 @@ def main() -> int:
             album = item["album"]
 
             status, payload = client.search_album(artist, album)
-            processed += 1
 
             if status == "rate_limit_abort":
                 aborted_by_429 = True
+                aborted_on_album = f"{artist} — {album}"
+                retry_after = int((payload or {}).get("retry_after", 60))
+                last_retry_after = retry_after
+                state["ban_until"] = (datetime.now(timezone.utc) + timedelta(seconds=retry_after)).isoformat()
                 print("🛑 Сработал предохранитель по Retry-After — завершаю без эскалации бана")
                 break
+
+            attempted += 1
 
             if status == "ok" and payload:
                 found += 1
@@ -420,13 +445,15 @@ def main() -> int:
                     "status": "not_found",
                     "checked_at": datetime.now(timezone.utc).isoformat(),
                 }
+            else:
+                errors += 1
 
             if len(pending_updates) >= FLUSH_EVERY_ALBUMS:
                 upd = flush_updates_to_db(conn, pending_updates)
                 updated_rows_total += upd
                 pending_updates.clear()
 
-            if processed % SAVE_EVERY_ALBUMS == 0:
+            if attempted % SAVE_EVERY_ALBUMS == 0:
                 save_json(CACHE_PATH, cache)
 
         if pending_updates:
@@ -437,17 +464,22 @@ def main() -> int:
     finally:
         save_json(CACHE_PATH, cache)
         state["runs"] = int(state.get("runs", 0)) + 1
-        state["total_albums_checked"] = int(state.get("total_albums_checked", 0)) + processed
+        state["total_albums_checked"] = int(state.get("total_albums_checked", 0)) + attempted
         state["last_run_at"] = datetime.now(timezone.utc).isoformat()
         state["last_aborted_by_429"] = aborted_by_429
+        state["last_retry_after_sec"] = last_retry_after
+        state["aborted_on_album"] = aborted_on_album
+        if not aborted_by_429:
+            state["ban_until"] = None
         save_json(STATE_PATH, state)
         conn.close()
 
     elapsed = time.time() - start_ts
     print(
-        f"📊 Итог: альбомов={processed}, API={client.api_calls}, 429={client.count_429}, "
-        f"найдено={found}, not_found={not_found}, строк обновлено={updated_rows_total}, "
-        f"elapsed={elapsed:.1f}s, aborted_by_429={aborted_by_429}"
+        f"📊 Итог: обработано={attempted}/{len(queue)}, API={client.api_calls}, 429={client.count_429}, "
+        f"найдено={found}, not_found={not_found}, errors={errors}, "
+        f"строк обновлено={updated_rows_total}, elapsed={elapsed:.1f}s, "
+        f"aborted_by_429={aborted_by_429}, aborted_on={aborted_on_album}"
     )
     return 0
 
