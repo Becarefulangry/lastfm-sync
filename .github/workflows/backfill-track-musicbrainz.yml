@@ -59,10 +59,10 @@ jobs:
           SUPABASE_PASSWORD: ${{ secrets.SUPABASE_PASSWORD }}
           MUSICBRAINZ_USER_AGENT: "LastfmYearBackfill/1.0 (anotherchina@gmail.com; https://github.com/Becarefulangry/lastfm-sync)"
           MB_BATCH_SIZE: "15000"
-          MB_MAX_PAIRS: "55"
+          MB_MAX_PAIRS: "50"
           MB_BLOCK_SIZE: "15"
-          MB_MID_PAUSE_SEC: "120"
-          MB_RATE_LIMIT: "3.4"
+          MB_MID_PAUSE_SEC: "150"
+          MB_RATE_LIMIT: "3.5"
           MB_MAX_RUNTIME_SEC: "2800"
         run: |
           set -o pipefail
